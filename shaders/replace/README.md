@@ -53,7 +53,10 @@ To see it before writing anything, put the translator's own output for the progr
 replacement's name (it is saved by `LARP_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
 program's console container offline
 with that folder named: `LARP_SHADER_REPLACE=<folder> larp translate <hash>.<stage>.cdxil
---pipelines --list`. The translated program's DXIL, disassembled, shows how it
+--pipelines --list`. Without a run, `larp translate <game folder>\shaders.rpf --only <hash> --list --pipelines`
+translates that program alone from the title's files (`--save-containers <dir>` also writes its `<hash>.cdxil`;
+`LARP_EMIT_DUMP=<dir>` its translation; `LARP_HOST_MAX_WAVE=32` and `LARP_VIEW_LIMIT=999999` as on an NVIDIA
+card with the 1,000,000-view heap). The translated program's DXIL, disassembled, shows how it
 reads each binding.
 
 ## Bindings

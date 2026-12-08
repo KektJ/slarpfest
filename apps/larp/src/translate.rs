@@ -167,12 +167,55 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// `--only` and `--save-containers`: the programs to translate, by the
+/// hash a run's log names them by, and where to write their containers.
+#[derive(Default)]
+pub struct Only {
+    /// The hashes (16 lower-case hex digits); `None`: every program.
+    pub hashes: Option<HashSet<String>>,
+    /// Where each program `hashes` names is written as `<hash>.cdxil`, the
+    /// console container `LARP_SHADER_SAVE` writes in a run.
+    pub save: Option<PathBuf>,
+}
+
+impl Only {
+    /// The hashes `--only` gave (each may list several, split by commas,
+    /// semicolons or spaces); `None` where it gave none.
+    pub fn hashes(given: &[String]) -> Option<HashSet<String>> {
+        let set: HashSet<String> = given
+            .iter()
+            .flat_map(|g| g.split([',', ';', ' ']))
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        (!set.is_empty()).then_some(set)
+    }
+
+    /// `hash` is to be translated (and its container saved, when asked).
+    fn takes(&self, hash: &str, bytes: &[u8]) -> bool {
+        let Some(hashes) = &self.hashes else {
+            return true;
+        };
+        if !hashes.contains(hash) {
+            return false;
+        }
+        if let Some(dir) = &self.save {
+            let to = dir.join(format!("{hash}.cdxil"));
+            if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&to, bytes)) {
+                eprintln!("could not write {}: {e}", to.display());
+            }
+        }
+        true
+    }
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    only: &Only,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
@@ -232,7 +275,7 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            translate(job, entry.path(), &seen, &mut t, &mut checks, only);
                         }
                         lock(&total).merge(t);
                     });
@@ -324,6 +367,7 @@ fn translate(
     seen: &Mutex<HashSet<blake3::Hash>>,
     t: &mut Tally,
     checks: &mut Checks,
+    only: &Only,
 ) {
     let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
@@ -332,6 +376,9 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    if !only.takes(&hash, &bytes) {
+        return;
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -825,6 +872,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// as other LARP switches do.
 fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+#[test]
+fn only_takes_the_hashes_given_in_any_case_and_separator() {
+    assert!(Only::hashes(&[]).is_none());
+    assert!(Only::hashes(&[" , ".into()]).is_none());
+    let only = Only {
+        hashes: Only::hashes(&["53BF43A0ABCCDA0E, a25ed0e3d4d521ba".into(), "0123456789abcdef".into()]),
+        save: None,
+    };
+    for hash in ["53bf43a0abccda0e", "a25ed0e3d4d521ba", "0123456789abcdef"] {
+        assert!(only.takes(hash, &[]), "{hash}");
+    }
+    assert!(!only.takes("fedcba9876543210", &[]));
+    assert!(Only::default().takes("fedcba9876543210", &[]));
 }
 
 #[cfg(test)]
