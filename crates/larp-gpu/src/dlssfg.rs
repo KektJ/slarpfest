@@ -242,9 +242,36 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate, else FSR where it can. DLSS named where this run never had
+/// its frame generation (RTX 20/30 and GTX cards, an old driver) is FSR's
+/// too, said once ([`pick`]).
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
+    let asked = ASKED_GENERATOR.load(Relaxed);
+    let dlss_absent = GAVE_UP[Generator::Dlss.index()].get().is_none()
+        && matches!(OFFERED[Generator::Dlss.index()].get(), Some(Err(_)));
+    let generator = pick(asked, dlss_absent, can);
+    if asked == 1 && generator == Generator::Fsr && !SAID_FSR_IN_PLACE.swap(true, Relaxed) {
+        let why = offered_by(Generator::Dlss).err().unwrap_or_default();
+        tracing::warn!(
+            "frame generation: DLSS frame generation is not there ({why}); FSR frame generation runs in its place, \
+             with the upscaler as set"
+        );
+    }
+    generator
+}
+
+/// [`chosen`] said that FSR's frame generation runs in place of DLSS's.
+static SAID_FSR_IN_PLACE: AtomicBool = AtomicBool::new(false);
+
+/// The generator for `asked` ([`ask_generator`]'s number), where DLSS's frame
+/// generation was never there in this run (`dlss_absent`: found missing by
+/// [`prepare`], not given up after failures), with what `can` generate.
+/// From larp-dilih 1.2.4's `pick`, by what NGX found instead of the card's
+/// name, so a card it lets generate (an unlocker's included) keeps DLSS.
+/// DLSS given up after failing still stays off, as named.
+fn pick(asked: u32, dlss_absent: bool, can: impl Fn(Generator) -> bool) -> Generator {
+    match asked {
+        1 if dlss_absent && can(Generator::Fsr) => Generator::Fsr,
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
@@ -252,6 +279,27 @@ fn chosen() -> Generator {
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_frame_generation_named_where_it_never_was_is_fsrs() {
+    use Generator::*;
+    let all = |_: Generator| true;
+    let no_dlss = |g: Generator| g != Dlss;
+    let none = |_: Generator| false;
+    // RTX 40/50 (DLSS there): as named.
+    for (asked, g) in [(0, Dlss), (1, Dlss), (2, Fsr), (3, Mvfg), (4, Ditto)] {
+        assert_eq!(pick(asked, false, all), g, "DLSS there, {asked}");
+    }
+    // RTX 20/30, GTX (DLSS never there): DLSS named and Automatic are FSR's; others as named.
+    for (asked, g) in [(0, Fsr), (1, Fsr), (2, Fsr), (3, Mvfg), (4, Ditto)] {
+        assert_eq!(pick(asked, true, no_dlss), g, "DLSS absent, {asked}");
+    }
+    // Without FSR's runtime: DLSS, which says why it is not there.
+    assert_eq!(pick(1, true, none), Dlss);
+    // DLSS given up after failing (not absent): stays named, off for the run.
+    assert_eq!(pick(1, false, no_dlss), Dlss);
 }
 
 /// The generator that generates when frames are asked for, and the most
