@@ -790,7 +790,84 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Pairs of copies taken in turn, one a frame ([`input_copies`]).
+const COPY_SETS: usize = 4;
+
+/// Our copies, all made for the same two textures of the title, and the
+/// next to write. A frame's copies are written while the work of an
+/// earlier frame may still read its own: Streamline's frame generation
+/// (`crate::slfg`) reads its tags on the card in work of its own, on its
+/// own queue and later than the present when frames run long, and a pair
+/// written again under that read races it across queues. Taken in turn, a
+/// pair is written again only [`COPY_SETS`] frames after it was last
+/// given. (Holding a pair, as `crate::slfg` does, keeps it alive; it does
+/// not keep it from being written.) From larp-dilih 1.2.4.
+struct CopySets<T> {
+    sets: Vec<Arc<T>>,
+    /// The title's two textures the sets were made for (their size and format).
+    made_for: [(u64, u32, i32); 2],
+    next: usize,
+}
+
+impl<T> CopySets<T> {
+    const fn new() -> Self {
+        Self { sets: Vec::new(), made_for: [(0, 0, 0); 2], next: 0 }
+    }
+
+    /// The next pair for textures described by `made_for`: one of those
+    /// there are once all [`COPY_SETS`] are made, `None` where one is to
+    /// be made (all of them are let go first where they were made for
+    /// other textures).
+    fn take(&mut self, made_for: [(u64, u32, i32); 2]) -> Option<Arc<T>> {
+        if !self.sets.is_empty() && self.made_for != made_for {
+            // Whoever still holds a pair keeps it (the lists, `crate::slfg`).
+            self.clear();
+        }
+        if self.sets.len() < COPY_SETS {
+            return None;
+        }
+        let at = self.next % COPY_SETS;
+        self.next = at + 1;
+        Some(self.sets[at].clone())
+    }
+
+    /// `made`, a new pair for `made_for`, is the one given this frame.
+    fn add(&mut self, made_for: [(u64, u32, i32); 2], made: Arc<T>) {
+        self.made_for = made_for;
+        self.sets.push(made);
+        self.next = self.sets.len() % COPY_SETS;
+    }
+
+    fn clear(&mut self) {
+        self.sets.clear();
+        self.next = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn input_copies_are_taken_in_turn_and_made_again_for_other_textures() {
+    let a = [(1920, 1080, 40), (1920, 1080, 34)];
+    let b = [(2560, 1440, 40), (2560, 1440, 34)];
+    let mut sets = CopySets::<u32>::new();
+    // The first frames make a pair each; then the pairs come in turn, each
+    // given again only COPY_SETS frames later.
+    for n in 0..COPY_SETS as u32 {
+        assert!(sets.take(a).is_none());
+        sets.add(a, Arc::new(n));
+    }
+    let given: Vec<u32> = (0..2 * COPY_SETS).map(|_| *sets.take(a).unwrap()).collect();
+    assert_eq!(given, [0, 1, 2, 3, 0, 1, 2, 3]);
+    // Other textures: every pair let go, made anew.
+    assert!(sets.take(b).is_none());
+    assert!(sets.sets.is_empty());
+    sets.add(b, Arc::new(9));
+    assert!(sets.take(b).is_none(), "fewer than COPY_SETS made: another is made");
+    sets.clear();
+    assert!(sets.take(a).is_none());
+}
+
+static COPIES: Mutex<CopySets<InputCopies>> = Mutex::new(CopySets::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -858,8 +935,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    if let Some(copies) = slot.take([depth_key, vectors_key]) {
+        return Some(copies);
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -879,7 +956,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    slot.add([depth_key, vectors_key], made.clone());
     Some(made)
 }
 
@@ -1968,7 +2045,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
