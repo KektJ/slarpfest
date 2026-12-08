@@ -128,6 +128,14 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+        /// Translate only the programs with these hashes (as the log names
+        /// them; repeat it, or separate them with commas).
+        #[arg(long, value_name = "HASH")]
+        only: Vec<String>,
+        /// With --only: write each of those programs' console containers
+        /// to this folder as `<hash>.cdxil`.
+        #[arg(long, value_name = "DIR", requires = "only")]
+        save_containers: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -239,13 +247,19 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            only,
+            save_containers,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            let only = translate::Only {
+                hashes: translate::Only::hashes(&only),
+                save: save_containers,
+            };
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get), &only)
         }
         Command::Run {
             exe,
