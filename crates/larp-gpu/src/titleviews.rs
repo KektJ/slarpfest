@@ -107,39 +107,6 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LARP_INPLACE` (`crate::inplace`, larp frontier, from bandaid): the views that show `[at, at + len)` now, as runs
-/// of (section handle, offset in the section, title address, bytes) in address order, runs of one section whose
-/// bytes follow on joined; false (and `out` as far as it got) if some byte of the range is no view's.
-pub(crate) fn runs(at: usize, len: usize, out: &mut Vec<(usize, u64, usize, usize)>) -> bool {
-    out.clear();
-    runs_in(&views().views, at, len, out)
-}
-
-/// [`runs`] over the views `views` (by address: bytes, section, offset).
-fn runs_in(
-    views: &BTreeMap<usize, (usize, usize, u64)>,
-    at: usize,
-    len: usize,
-    out: &mut Vec<(usize, u64, usize, usize)>,
-) -> bool {
-    let end = at.saturating_add(len);
-    let mut a = at;
-    while a < end {
-        let Some((&base, &(bytes, section, offset))) = views.range(..=a).next_back().filter(|(base, view)| *base + view.0 > a)
-        else {
-            return false;
-        };
-        let b = end.min(base + bytes);
-        let off = offset + (a - base) as u64;
-        match out.last_mut() {
-            Some(last) if last.0 == section && last.1 + last.3 as u64 == off => last.3 += b - a,
-            _ => out.push((section, off, a, b - a)),
-        }
-        a = b;
-    }
-    true
-}
-
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
@@ -198,28 +165,6 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
 mod tests {
     use super::*;
 
-    /// `LARP_INPLACE`'s lookup: a range shown by views comes back as runs of sections, runs of one section whose
-    /// bytes follow on joined (even across two views), and any byte no view shows refuses the whole range.
-    #[test]
-    fn runs_join_views_of_one_section_and_refuse_gaps() {
-        let mut views = BTreeMap::new();
-        views.insert(0x1000, (0x1000, 7, 0x10_000)); // [0x1000, 0x2000) of section 7 from 0x10000
-        views.insert(0x2000, (0x1000, 7, 0x11_000)); // follows on in the section too
-        views.insert(0x3000, (0x1000, 9, 0x0)); // another section
-        views.insert(0x5000, (0x1000, 7, 0x40_000)); // after a gap
-        let mut out = Vec::new();
-        assert!(runs_in(&views, 0x1800, 0x2000, &mut out));
-        assert_eq!(out, vec![(7, 0x10_800, 0x1800, 0x1800), (9, 0x0, 0x3000, 0x800)]);
-        out.clear();
-        assert!(runs_in(&views, 0x5100, 0x10, &mut out));
-        assert_eq!(out, vec![(7, 0x40_100, 0x5100, 0x10)]);
-        out.clear();
-        assert!(!runs_in(&views, 0x3800, 0x1000, &mut out), "0x4000..0x5000 is no view's");
-        out.clear();
-        assert!(!runs_in(&views, 0x800, 0x1000, &mut out), "below the first view");
-        out.clear();
-        assert!(runs_in(&views, 0x1000, 0, &mut out) && out.is_empty());
-    }
     /// Maps `[at, at + len)` as a view of `section` from `offset`, as
     /// [`title_memory_view`] does, without telling the write guards.
     fn map(at: usize, len: usize, section: usize, offset: u64) {

@@ -138,8 +138,6 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
-/// `LARP_INPLACE`: the fed heap's copies read title memory where it lies (larp frontier, from bandaid).
-pub mod inplace;
 pub mod planes;
 mod stall;
 pub mod streamed;
