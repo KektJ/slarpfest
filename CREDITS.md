@@ -18,6 +18,8 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
 - **SomeRandomGame** ([NoneNameDev/SomeRandomGame](https://github.com/NoneNameDev/SomeRandomGame), GPL-3.0-or-later) by **NoneNameDev** ("Nikz"), commit `bb956c5`, ported selectively:
   - Replacement shaders for `WindNew:CS_ProjectionIteration` (`a25ed0e3d4d521ba`: one group barrier in place of the wave32 LDS meetings, native NaN tests) and `postfx:CS_DepthUpscale` (`53bf43a0abccda0e`), rebased onto `view_heap_layout.hlsli` and this translator's arithmetic.
   - The offline translator's hash filter, as `larp translate --only <hash> [--save-containers <dir>]`.
+- **LarpCeption** ([larpalpatin/LarpCeption](https://github.com/larpalpatin/LarpCeption), GPL-3.0) by **REA**, ported selectively and reworked:
+  - The view heap pass's range index, kept spans and shared copy-on-write held set (`53abddc`, `f4064c7`), and host textures for mip and loaded levels made on the streaming workers (`28cdbec`).
 - **gimzzylarpv4** by **Gimzzy** (GPL-3.0-or-later), ported selectively:
   - NaN/Inf guards in the projected decal replacement shaders (`1f1fbd86759b3da2`, `b96880482a17f632`, `e4a9f58e3acfcf7b`, `c4183d3cbee28e8e`) and the final composite (`7c649c422f6208e4`), rebased onto `view_heap_layout.hlsli`.
   - The `WaveWide` rule for `CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620618869072a85`, flat 16 px blocks in local shadows).
