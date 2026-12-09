@@ -98,6 +98,10 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// The frame the once-per-frame pass over a view heap's buffer views
+    /// last refreshed this copy whole, if it is not write-watched
+    /// (`draw::State::heap_buffers`; `u64::MAX`: never).
+    heap_pass_frame: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -1829,7 +1833,31 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// For the view heap pass, of a copy that is not write-watched: whether
+    /// `frame` is the first to refresh it (at most one whole refresh a
+    /// frame), noting it if so.
+    pub(crate) fn heap_pass_first_in(&self, frame: u64) -> bool {
+        self.heap_pass_frame.swap(frame, Ordering::Relaxed) != frame
+    }
+
+    /// The buffer object an uploaded copy belongs to.
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
+    /// `asked` bytes at `address` cut to the copy's end.
+    pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
+        asked.min(self.start + self.len - address)
+    }
+
+    /// Whether this copy is the fed graphics heap (`crate::heapfeed`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_fed(&self) -> bool {
+        self.fed
+    }
+
     /// The copy's own number (see the field).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2001,6 +2029,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            heap_pass_frame: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
             owned: false,
