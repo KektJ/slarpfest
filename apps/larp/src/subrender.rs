@@ -483,7 +483,9 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
-/// setters start to run for them too.
+/// setters start to run for them too. Every call: the lighting phase split
+/// into its parts ([`inject_lighting_split`]), and the workers woken once
+/// the batch is queued ([`lpt_lock_and_wake`]).
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
@@ -512,7 +514,745 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    let base = LPT_BASE.load(Ordering::Acquire);
+    let (split, three_way) = if base != 0 && SPLIT_INSTALLED.load(Ordering::Acquire) {
+        inject_lighting_split(list, base)
+    } else {
+        (false, false)
+    };
+    SPLIT_ACTIVE_THIS_FRAME.store(split, Ordering::Release);
+    SPLIT_3WAY_ACTIVE_THIS_FRAME.store(three_way, Ordering::Release);
+    let result = original(list, b, c, d);
+    SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    lpt_flush_pending_wakes();
+    result
+}
+
+// ============================================================================
+// The order the workers take a batch in, and the lighting phase in parts.
+// Ported from LarpCeption (REA, `c884a225`, `5794626b`, `fd510ef3`) for
+// build 1.0.2.1 only (`install_lpt_scheduler` checks `run_phases`' address);
+// the addresses below are that build's image offsets.
+// ============================================================================
+
+/// How many of a parallel batch's heaviest independent phases go to the
+/// front of the workers' queue (the rest keep the title's order, so the
+/// render thread's submission is still fed from the first task at once):
+/// the longest first, so no worker is left starting one late. REA's choice
+/// with the lighting phase in three parts.
+const LPT_HOISTED: usize = 6;
+
+static LPT_BASE: AtomicUsize = AtomicUsize::new(0);
+static LPT_PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
+static mut LPT_PENDING_EVENTS: [usize; 16] = [0; 16];
+
+/// Empirical open-world CPU weights (units of ~0.1 ms) for independent
+/// (`dep_sem == 0`) parallel render phases, keyed by `(phase_id, fn_rva)`
+/// (REA's measurements).
+#[inline]
+fn lpt_phase_weight(pid: u32, fn_rva: usize) -> u16 {
+    match fn_rva {
+        0x015b_4aa0 => 230, // pid=1  lighting (~21.9 ms unsplit, ~12.1 ms Part A)
+        0x0093_cd10 => 135, // pid=78 (~12.3-13.5 ms)
+        0x0135_3d40 => 120, // pid=65 (~11.8 ms)
+        0x0125_8ad0 => 100, // pid=11 scene/water (~9.8-11.0 ms)
+        0x0047_df60 => if pid == 84 { 70 } else { 25 }, // pid=84 (~7.0 ms) / pid=83 (~2.4 ms)
+        0x00d3_ac60 => 60,  // pid=36 (~5.9 ms)
+        0x00fd_2d80 => 55,  // pid=67 (~5.4 ms)
+        0x004a_db60 => 51,  // pid=15 postfx (~5.1 ms)
+        0x0111_c540 => if pid == 25 { 44 } else { 32 }, // pid=25/24/23 (~2.3-4.4 ms)
+        0x00c0_2530 => 34,  // pid=58 (~3.3 ms)
+        0x0130_4dd0 => 28,  // pid=14 (~2.8 ms)
+        0x011c_e190 => 25,  // pid=74 (~2.5 ms)
+        0x0107_cbb0 => 24,  // pid=18 (~2.4 ms)
+        0x0115_44b0 => 22,  // pid=13 (~2.2 ms)
+        0x0122_d9c0 => 20,  // pid=42 (~2.0 ms)
+        0x00d0_1b10 => 19,  // pid=81 (~1.9 ms)
+        0x0065_7280 => 14,  // pid=21 paraboloid shadows (~1.3 ms x4-5)
+        _ => 0,
+    }
+}
+
+/// Into `out`, the tasks of `tasks` (task, weight) with the `n` heaviest of
+/// weight above 0 first, heaviest first (the earlier of equal ones first),
+/// and the rest in their order.
+fn hoist(tasks: &[(usize, u16)], n: usize, out: &mut [usize]) {
+    let mut chosen = [false; 128];
+    let mut len = 0usize;
+    for _ in 0..n.min(tasks.len()) {
+        let mut best: Option<usize> = None;
+        let mut best_weight = 0u16;
+        for (j, task) in tasks.iter().enumerate() {
+            if !chosen[j] && task.1 > best_weight {
+                best_weight = task.1;
+                best = Some(j);
+            }
+        }
+        let Some(j) = best else { break };
+        chosen[j] = true;
+        out[len] = tasks[j].0;
+        len += 1;
+    }
+    for (j, task) in tasks.iter().enumerate() {
+        if !chosen[j] {
+            out[len] = task.0;
+            len += 1;
+        }
+    }
+}
+
+/// The workers' start events held back by [`lpt_defer_wake`], set now.
+#[inline]
+fn lpt_flush_pending_wakes() {
+    let n = LPT_PENDING_LEN.swap(0, Ordering::AcqRel);
+    if n == 0 {
+        return;
+    }
+    let base = LPT_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `base + 0x5930` is the title's `SetEvent` wrapper;
+    // `LPT_PENDING_EVENTS` is only written and read on the render thread,
+    // inside `run_phases`.
+    unsafe {
+        let set_event: extern "system" fn(usize) -> usize = std::mem::transmute(base + 0x5930);
+        for i in 0..n.min(16) {
+            let event = LPT_PENDING_EVENTS[i];
+            if event != 0 {
+                set_event(event);
+            }
+        }
+    }
+}
+
+/// Replaces `0x43c407a: call 0x5930` (`SetEvent(worker[i].start_event)` on
+/// the first parallel task of a batch): the wake is held back until every
+/// parallel task of the batch is in the ring queue.
+extern "system" fn lpt_defer_wake(event: usize) -> usize {
+    let idx = LPT_PENDING_LEN.load(Ordering::Relaxed);
+    if idx < 16 {
+        // SAFETY: only called on the render thread inside `run_phases`.
+        unsafe {
+            LPT_PENDING_EVENTS[idx] = event;
+        }
+        LPT_PENDING_LEN.store(idx + 1, Ordering::Release);
+        return 1;
+    }
+    // SAFETY: the title's `SetEvent` wrapper.
+    let set_event: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x5930) };
+    set_event(event)
+}
+
+/// Replaces `0x43c3b41: call 0x4e9b640` (`lock(queue_mutex)` at the start
+/// of the NULL-sentinel flush loop). Holding the queue mutex, before any
+/// worker has popped a task, puts the batch's [`LPT_HOISTED`] heaviest
+/// independent phases first (the GPU submission array's order is not
+/// changed), then wakes the held-back workers.
+extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let res = lock_fn(mutex);
+    if LPT_PENDING_LEN.load(Ordering::Acquire) == 0 {
+        return res;
+    }
+    // SAFETY: we hold `queue_mutex` and no worker has been woken.
+    unsafe {
+        let ring = (base + 0x9C3_BA30) as *mut usize;
+        let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as usize;
+        let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+        let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+        if count > 1 && count <= 120 && (read_idx + count) % 128 == write_idx % 128 {
+            let three_way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+            let mut tasks: [(usize, u16); 128] = [(0, 0); 128];
+            for (j, task) in tasks.iter_mut().enumerate().take(count) {
+                let ptr = ring.add((read_idx + 1 + j) % 128).read();
+                let phase = if ptr != 0 { (ptr as *const usize).read() } else { 0 };
+                let weight = if phase != 0 && (phase as *const usize).read() == 0 {
+                    if phase == (&raw const PART_B_PHASE) as usize {
+                        if three_way { 115 } else { 225 }
+                    } else if phase == (&raw const PART_C_PHASE) as usize {
+                        75
+                    } else {
+                        let fn_rva = ((phase + 0x08) as *const usize).read().wrapping_sub(base);
+                        let pid = ((phase + 0x1C) as *const u32).read();
+                        if fn_rva == 0x015b_4aa0 && three_way { 125 } else { lpt_phase_weight(pid, fn_rva) }
+                    }
+                } else {
+                    0
+                };
+                *task = (ptr, weight);
+            }
+            let mut out: [usize; 128] = [0; 128];
+            hoist(&tasks[..count], LPT_HOISTED, &mut out[..count]);
+            for (j, &task) in out.iter().enumerate().take(count) {
+                ring.add((read_idx + 1 + j) % 128).write(task);
+            }
+        }
+    }
+    lpt_flush_pending_wakes();
+    res
+}
+
+// The lighting phase (`phase=1`, `0x15b4aa0`/`0x15b4ab0`) in three parts on
+// three workers, split where no ray-tracing scope is open and no branch
+// crosses (REA's analysis):
+//   - Part A (Markers `0x3e..0x48`): the prolog and its markers; signals
+//     `PAST_46` at `0x47` (`0x15b58ae`) and `PART_A_DONE` at `0x49`
+//     (`0x15b5c66`), then jumps to the epilog (`0x15b6d84`).
+//   - Part B (`0x49..` up to `0x15b63b4`): a phase of ours injected right
+//     after the lighting phase in `run_phases`' list, so the title's own
+//     `subrender_exec_task` gives it the next command list in submission
+//     order (and its own texture-state tracking resolves the barriers
+//     between the lists). Runs the prolog, binds the per-thread `gctx`
+//     globals Part A would have left (`on_light_at_3f`), jumps to
+//     `0x15b5c3c`, waits for `PAST_46` before `49b` (`0x15b6207`, which
+//     touches the ping-pong history Part A writes up to `0x47`), and goes
+//     to the epilog at `0x15b63b4`.
+//   - Part C (`0x15b63ab`: `LockRT(1)`, Markers `0x4e..0x53`): a second
+//     phase of ours, after Part B; no wait (REA's shipped `none`).
+// If the hook at `0x15b63b4` cannot be placed, two parts: Part B runs on to
+// the end and waits for `PART_A_DONE` at `0x4e` (`0x15b644a`).
+
+/// A render phase as the title's queue holds it.
+#[repr(C, align(64))]
+struct RagePhase {
+    dep_sem: usize,  // +0x00
+    fn_ptr: usize,   // +0x08
+    this_ptr: usize, // +0x10
+    arg_u32: u32,    // +0x18
+    phase_id: u32,   // +0x1C
+    _pad: [u64; 4],  // +0x20..+0x40
+}
+
+static mut PART_B_PHASE: RagePhase = RagePhase { dep_sem: 0, fn_ptr: 0, this_ptr: 0, arg_u32: 0, phase_id: 1, _pad: [0; 4] };
+static mut PART_C_PHASE: RagePhase = RagePhase { dep_sem: 0, fn_ptr: 0, this_ptr: 0, arg_u32: 0, phase_id: 1, _pad: [0; 4] };
+
+static SPLIT_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPLIT_3WAY_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPLIT_ACTIVE_THIS_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPLIT_3WAY_ACTIVE_THIS_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPLIT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAST_46_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PART_A_DONE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// (epoch, past 0x46, Part A done), for the parts that wait.
+static LIGHT_SYNC: (std::sync::Mutex<(u64, bool, bool)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, true, true)), std::sync::Condvar::new());
+
+static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
+static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
+static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
+static LIGHT_63B4_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// 0 = not a lighting part, 1 = Part A, 2 = Part B, 3 = Part C.
+    static TLS_LIGHT_ROLE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TLS_LIGHT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The title's TLS block of the calling thread.
+#[inline]
+unsafe fn read_tls_base() -> usize {
+    let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
+    let table: *const usize;
+    // SAFETY: the thread's TLS slot table (TEB + 0x58), at the title's index.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+        *table.add(idx)
+    }
+}
+
+/// A new frame's split: nothing signalled yet.
+fn light_sync_reset() {
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = g.0.wrapping_add(1);
+    g.1 = false;
+    g.2 = false;
+    SPLIT_EPOCH.store(g.0, Ordering::Release);
+    PAST_46_FAST.store(false, Ordering::Release);
+    PART_A_DONE_FAST.store(false, Ordering::Release);
+}
+
+fn light_signal_past_46() {
+    if PAST_46_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    LIGHT_SYNC.1.notify_all();
+}
+
+fn light_signal_part_a_done() {
+    PAST_46_FAST.store(true, Ordering::Release);
+    if PART_A_DONE_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    g.2 = true;
+    LIGHT_SYNC.1.notify_all();
+}
+
+/// Waits, in this frame's split, until `ready` of the signals is true.
+fn light_wait(fast: &std::sync::atomic::AtomicBool, ready: fn(&(u64, bool, bool)) -> bool) {
+    if fast.load(Ordering::Acquire) {
+        return;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch && !ready(&g) {
+        g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+static PART_B_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PART_C_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Entry point of the injected Part B phase: calls `0x15b4ab0` itself, so
+/// the prolog runs on Part B's worker and `larp_light_at_3f` sends it to
+/// `0x15b5c3c` (`Marker 0x49`). Its own counter keeps the linker from
+/// folding it with [`lighting_part_c_entry`].
+#[inline(never)]
+extern "system" fn lighting_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    PART_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the lighting phase's body in the title's image.
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x015B_4AB0) };
+    body(this_ptr, arg_u32)
+}
+
+/// Entry point of the injected Part C phase: as Part B's, sent to
+/// `0x15b63ab` (`LockRT(1)` + `Marker 0x4e..0x53`).
+#[inline(never)]
+extern "system" fn lighting_part_c_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    PART_C_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the lighting phase's body in the title's image.
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x015B_4AB0) };
+    body(this_ptr, arg_u32)
+}
+
+/// Detour of `0x4ea5b20(mgr, phase)`, which returns a finished phase to the
+/// title's free list: our two never go there; `tls[0x10e8]` is cleared as
+/// the title would.
+extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
+    if phase == (&raw const PART_B_PHASE) as usize || phase == (&raw const PART_C_PHASE) as usize {
+        // SAFETY: as `0x4ea5b43: mov qword ptr [rax + 0x10e8], 0`.
+        unsafe {
+            let tls = read_tls_base();
+            *((tls + 0x10E8) as *mut usize) = 0;
+        }
+        return 0;
+    }
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let orig: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(ORIG_FREE_PHASE.load(Ordering::Acquire)) };
+    orig(mgr, phase)
+}
+
+/// Puts Part B (and Part C, three-way) right after the lighting phase
+/// (`0x15b4aa0`, `dep_sem == 0`) in `run_phases(list)`'s 128-entry ring.
+/// Returns whether the split runs this frame, and in three parts.
+fn inject_lighting_split(list: usize, base: usize) -> (bool, bool) {
+    if list == 0 {
+        return (false, false);
+    }
+    let three_way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire);
+    let add_n = if three_way { 2usize } else { 1usize };
+    // SAFETY: on the render thread at `run_phases(list)`'s entry, before it
+    // pops from the ring; the phases are the title's, and ours.
+    unsafe {
+        let entries = (list + 0x50) as *mut usize;
+        let write_ptr = (list + 0x450) as *mut u32;
+        let read_idx = *((list + 0x454) as *const u32) as usize;
+        let count_ptr = (list + 0x458) as *mut u32;
+        let write_idx = write_ptr.read() as usize;
+        let count = count_ptr.read() as usize;
+        if count < 4 || count + add_n > 121 || (read_idx + count) % 128 != write_idx % 128 {
+            return (false, false);
+        }
+        let flags = *((list + 0x530) as *const usize);
+        if flags == 0 || *((flags + 4) as *const u32) == 0x8000_0000 {
+            return (false, false);
+        }
+        let target_fn = base + 0x015B_4AA0;
+        let part_b_addr = (&raw mut PART_B_PHASE) as usize;
+        let part_c_addr = (&raw mut PART_C_PHASE) as usize;
+        let found = (0..count).find(|&j| {
+            let phase = entries.add((read_idx + 1 + j) % 128).read();
+            phase != 0
+                && phase != part_b_addr
+                && phase != part_c_addr
+                && (phase as *const usize).read() == 0
+                && ((phase + 0x08) as *const usize).read() == target_fn
+                && ((phase + 0x1C) as *const u32).read() == 1
+        });
+        let Some(lj) = found else {
+            return (false, false);
+        };
+        let src_phase = entries.add((read_idx + 1 + lj) % 128).read();
+        let src_this = ((src_phase + 0x10) as *const usize).read();
+        let src_arg = ((src_phase + 0x18) as *const u32).read();
+        PART_B_PHASE.dep_sem = 0;
+        PART_B_PHASE.fn_ptr = lighting_part_b_entry as *const () as usize;
+        PART_B_PHASE.this_ptr = src_this;
+        PART_B_PHASE.arg_u32 = src_arg;
+        PART_B_PHASE.phase_id = 1;
+        if three_way {
+            PART_C_PHASE.dep_sem = 0;
+            PART_C_PHASE.fn_ptr = lighting_part_c_entry as *const () as usize;
+            PART_C_PHASE.this_ptr = src_this;
+            PART_C_PHASE.arg_u32 = src_arg;
+            PART_C_PHASE.phase_id = 1;
+        }
+        for j in (lj + 1..count).rev() {
+            let from = (read_idx + 1 + j) % 128;
+            let to = (read_idx + 1 + j + add_n) % 128;
+            entries.add(to).write(entries.add(from).read());
+        }
+        entries.add((read_idx + 1 + lj + 1) % 128).write(part_b_addr);
+        if three_way {
+            entries.add((read_idx + 1 + lj + 2) % 128).write(part_c_addr);
+        }
+        write_ptr.write(((write_idx + add_n) % 128) as u32);
+        count_ptr.write((count + add_n) as u32);
+        light_sync_reset();
+        (true, three_way)
+    }
+}
+
+/// Binds a static global CBV (`base + cbv_rva`) into `gctx + 0x5540` under
+/// the engine's global variable id at `base + id_rva`, as `0x3574440` /
+/// `0x1d9c50` do.
+#[inline]
+unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usize) {
+    // SAFETY: the caller's: a live `gctx` on its own thread.
+    unsafe {
+        let id = *((base + id_rva) as *const u16) as u32;
+        if id == 0 {
+            return;
+        }
+        let slot = (id >> 2) as usize;
+        let cbv = (base + cbv_rva) as u64;
+        let cell = (gctx + 0x5540 + slot * 8) as *mut u64;
+        if cell.read() != cbv {
+            cell.write(cbv);
+            let dirty = (gctx + 0x20) as *mut u64;
+            dirty.write(dirty.read() | (0x1000u64 << (id & 3)));
+            let notify: extern "system" fn(usize, u32, u32) = std::mem::transmute(base + 0x04DA_8E20);
+            notify(gctx, id, 0);
+            *((gctx + 0x70C0 + slot * 2) as *mut u16) = 0;
+        }
+    }
+}
+
+/// Called by `larp_light_at_3f` (`0x15b4b71`). For Part B (role 2) or Part C
+/// (role 3): binds the per-thread `gctx` deferred lighting globals Part A
+/// sets on its own thread (no draws), and returns where the part begins,
+/// `base + 0x15b5c3c` (`Marker 0x49`) or `base + 0x15b63ab`. Else 0.
+extern "C" fn on_light_at_3f() -> usize {
+    let role = TLS_LIGHT_ROLE.with(|c| c.get());
+    if role != 2 && role != 3 {
+        return 0;
+    }
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: on Part B's or C's worker after the prolog set its TLS and
+    // `gctx`; the helpers bind per-thread `gctx` state only (REA's analysis).
+    unsafe {
+        let tls = read_tls_base();
+        let gctx = *((tls + 0x12A8) as *const usize);
+        // The depth copy (`0x11018c0`) is Part A's, on the card before B and C.
+        *((tls + 0x973) as *mut u8) = 1;
+        *((tls + 0x974) as *mut u32) = 0;
+        // Stochastic RT reflections' per-thread state, which Part A sets
+        // (`0x15b5723` -> `0x358f5a0(0)`, `0x15b5728` -> `0x3598ef0`) and B
+        // and C read: without it a worker whose TLS had `0x9a4 == 0` or a
+        // stale `0x9a0` took the fallback branch of `0x3599560` (REA,
+        // `fd510ef3`).
+        *((tls + 0x9A0) as *mut u32) = 0;
+        *((tls + 0x9A4) as *mut u8) = 1;
+        *((tls + 0x9A5) as *mut u8) = 0;
+        let bind_gbuffers: extern "system" fn(usize) = std::mem::transmute(base + 0x050D_0D10);
+        let bind_depth_srv: extern "system" fn() = std::mem::transmute(base + 0x050C_CB70);
+        let bind_cbv_1: extern "system" fn() = std::mem::transmute(base + 0x001D_9C50);
+        let bind_cbv_2: extern "system" fn() = std::mem::transmute(base + 0x001D_9CF0);
+        let bind_gi_cbv: extern "system" fn() = std::mem::transmute(base + 0x0357_4440);
+        if gctx != 0 {
+            bind_gbuffers(gctx);
+            bind_static_cbv(base, gctx, 0x0876_A790, 0x0876_A750);
+            bind_static_cbv(base, gctx, 0x0876_F2E0, 0x0876_F2A0);
+        }
+        bind_depth_srv();
+        bind_cbv_1();
+        bind_cbv_2();
+        bind_gi_cbv();
+    }
+    if role == 3 { base + 0x015B_63AB } else { base + 0x015B_5C3C }
+}
+
+/// Called by `larp_light_at_49` (`0x15b5c66`). Part A (role 1) signals
+/// `PART_A_DONE` and goes to the epilog (`base + 0x15b6d84`). Else 0.
+extern "C" fn on_light_at_49() -> usize {
+    if TLS_LIGHT_ROLE.with(|c| c.get()) != 1 {
+        return 0;
+    }
+    light_signal_part_a_done();
+    LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84
+}
+
+/// Called by `larp_light_at_63b4` (`0x15b63b4: call 0x52d22e0`, before
+/// `LockRT(1)` + `Marker 0x4e..0x53`). Three-way, Part B (role 2) ends here
+/// and goes to the epilog; Part C carries on from here. Else 0.
+extern "C" fn on_light_at_63b4() -> usize {
+    if SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) && TLS_LIGHT_ROLE.with(|c| c.get()) == 2 {
+        return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+    }
+    0
+}
+
+/// Replaces `0x15b58ae: call 0x369a50` (`Marker 0x47`): Part A signals
+/// `PAST_46`.
+extern "system" fn light_at_47(ctx: usize, marker_id: u32) -> u64 {
+    if TLS_LIGHT_ROLE.with(|c| c.get()) == 1 {
+        light_signal_past_46();
+    }
+    // SAFETY: the title's marker function.
+    let f: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(LIGHT_MARKER_TARGET.load(Ordering::Relaxed)) };
+    f(ctx, marker_id)
+}
+
+/// Replaces `0x15b6207: call 0x3298510` (`49b`): Part B waits for `PAST_46`
+/// before `0x25eed00` can touch the ping-pong history `0x076b9000`.
+extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    if TLS_LIGHT_ROLE.with(|cell| cell.get()) == 2 {
+        light_wait(&PAST_46_FAST, |g| g.1);
+    }
+    // SAFETY: the function the title's call names.
+    let f: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0329_8510) };
+    f(a, b, c, d)
+}
+
+/// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`): two-way, Part B
+/// waits for `PART_A_DONE` (three-way it has ended before here).
+extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
+    if TLS_LIGHT_ROLE.with(|c| c.get()) == 2 {
+        light_wait(&PART_A_DONE_FAST, |g| g.2);
+    }
+    // SAFETY: the title's marker function.
+    let f: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(LIGHT_MARKER_TARGET.load(Ordering::Relaxed)) };
+    f(ctx, marker_id)
+}
+
+unsafe extern "C" {
+    fn larp_light_at_3f();
+    fn larp_light_at_49();
+    fn larp_light_at_63b4();
+}
+
+// Each stub: ask; on 0 go on to the call's own target, else drop the call's
+// return address and jump where asked (at `0x3f`, with `rdi = rbx` as the
+// body has it at `0x49`).
+std::arch::global_asm!(
+    "
+    .globl larp_light_at_3f
+larp_light_at_3f:
+    push rcx
+    push rdx
+    sub rsp, 0x28
+    call {on_3f}
+    test rax, rax
+    jnz 1f
+    add rsp, 0x28
+    pop rdx
+    pop rcx
+    mov rax, [rip + {marker_target}]
+    jmp rax
+1:
+    add rsp, 0x28
+    pop rdx
+    pop rcx
+    add rsp, 8
+    mov rdi, rbx
+    jmp rax
+
+    .globl larp_light_at_49
+larp_light_at_49:
+    push rcx
+    push rdx
+    sub rsp, 0x28
+    call {on_49}
+    test rax, rax
+    jnz 1f
+    add rsp, 0x28
+    pop rdx
+    pop rcx
+    mov rax, [rip + {marker_target}]
+    jmp rax
+1:
+    add rsp, 0x28
+    pop rdx
+    pop rcx
+    add rsp, 8
+    jmp rax
+
+    .globl larp_light_at_63b4
+larp_light_at_63b4:
+    push rcx
+    push rdx
+    sub rsp, 0x28
+    call {on_63b4}
+    test rax, rax
+    jnz 1f
+    add rsp, 0x28
+    pop rdx
+    pop rcx
+    mov rax, [rip + {target_63b4}]
+    jmp rax
+1:
+    add rsp, 0x28
+    pop rdx
+    pop rcx
+    add rsp, 8
+    jmp rax
+    ",
+    on_3f = sym on_light_at_3f,
+    on_49 = sym on_light_at_49,
+    on_63b4 = sym on_light_at_63b4,
+    marker_target = sym LIGHT_MARKER_TARGET,
+    target_63b4 = sym LIGHT_63B4_TARGET,
+);
+
+/// Replaces `0x43c430f: call 0x43c4370` (`subrender_exec_task`) in the
+/// worker loop: a lighting part's worker knows its role, and Parts A and B
+/// (and the unsplit phase) run at `TIME_CRITICAL`, the frame's longest path.
+extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // 0 = other, 1 = Part A, 2 = Part B, 3 = Part C, 4 = lighting unsplit.
+    let light_kind: u8 = if task != 0 && base != 0 {
+        // SAFETY: `task` is a live record of the title's; `[task]` its phase.
+        unsafe {
+            let phase = (task as *const usize).read();
+            if phase == 0 {
+                0
+            } else if phase == (&raw const PART_B_PHASE) as usize {
+                2
+            } else if phase == (&raw const PART_C_PHASE) as usize {
+                3
+            } else if ((phase + 0x08) as *const usize).read().wrapping_sub(base) == 0x015B_4AA0 {
+                if SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) { 1 } else { 4 }
+            } else {
+                0
+            }
+        }
+    } else {
+        0
+    };
+    let is_lighting = light_kind != 0;
+    let prev_prio = if is_lighting && light_kind != 3 {
+        // SAFETY: the current thread's pseudo-handle.
+        unsafe {
+            let h = GetCurrentThread();
+            let old = GetThreadPriority(h);
+            if old != THREAD_PRIORITY_ERROR_RETURN && old != THREAD_PRIORITY_TIME_CRITICAL {
+                SetThreadPriority(h, THREAD_PRIORITY_TIME_CRITICAL);
+                Some(old)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if is_lighting {
+        TLS_LIGHT_ROLE.with(|c| c.set(if matches!(light_kind, 1..=3) { light_kind } else { 0 }));
+        TLS_LIGHT_EPOCH.with(|c| c.set(SPLIT_EPOCH.load(Ordering::Acquire)));
+    }
+    // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
+    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
+    let res = exec(task, gctx, async_ctx);
+    if is_lighting {
+        // Part A unblocks its waiters however it ended.
+        if light_kind == 1 {
+            light_signal_part_a_done();
+        }
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+        if let Some(old) = prev_prio {
+            // SAFETY: the current thread's pseudo-handle.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), old);
+            }
+        }
+    }
+    res
+}
+
+/// The batch order and the lighting split, for build 1.0.2.1 (by
+/// `run_phases`' address): after the recording threads are placed, as the
+/// split needs `run_phases` detoured.
+fn install_lpt_scheduler(s: &Subrender, base: usize) {
+    if s.run_phases != 0x43C_38A0 {
+        return;
+    }
+    LPT_BASE.store(base, Ordering::Release);
+    let Some(tls_idx) = larp_loader::title_tls_index() else {
+        tracing::warn!("subrender LPT: the title's TLS index is not known; not installed");
+        return;
+    };
+    TITLE_TLS_INDEX.store(tls_idx as usize, Ordering::Release);
+    LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
+    LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
+
+    const WAKE_OLD: [u8; 5] = [0xE8, 0xB1, 0x18, 0xC4, 0xFB];
+    const LOCK_OLD: [u8; 5] = [0xE8, 0xFA, 0x7A, 0xAD, 0x00];
+    const EXEC_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
+    // SAFETY: 5-byte `call rel32` sites in `run_phases` (`0x43c38a0`) and the
+    // worker loop (`0x43c4140`), each compared before it is changed, before
+    // any title thread runs.
+    unsafe {
+        if let Err(e) = larp_loader::call_site(base + 0x43C_407A, &WAKE_OLD, lpt_defer_wake as *const () as usize) {
+            tracing::warn!("subrender LPT: wake hook not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_site(base + 0x43C_3B41, &LOCK_OLD, lpt_lock_and_wake as *const () as usize) {
+            tracing::warn!("subrender LPT: lock hook not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_site(base + 0x43C_430F, &EXEC_OLD, lpt_exec_task as *const () as usize) {
+            // Without it no worker knows its part: no split.
+            tracing::warn!("subrender LPT: exec hook not placed: {e}; no lighting split");
+            return;
+        }
+        if RUN_PHASES.load(Ordering::Acquire) != 0 {
+            const AT_3F_OLD: [u8; 5] = [0xE8, 0xDA, 0x4E, 0xDB, 0xFE];
+            const AT_47_OLD: [u8; 5] = [0xE8, 0x9D, 0x41, 0xDB, 0xFE];
+            const AT_49_OLD: [u8; 5] = [0xE8, 0xE5, 0x3D, 0xDB, 0xFE];
+            const AT_49B_OLD: [u8; 5] = [0xE8, 0x04, 0x23, 0xCE, 0x01];
+            const AT_63B4_OLD: [u8; 5] = [0xE8, 0x27, 0xBF, 0xD1, 0x03];
+            const AT_4E_OLD: [u8; 5] = [0xE8, 0x01, 0x36, 0xDB, 0xFE];
+            let free_ok = larp_loader::detour_found(base + 0x04EA_5B20, base + 0x04EA_5B74, safe_free_phase as *const () as usize, &ORIG_FREE_PHASE);
+            let h1 = larp_loader::call_site(base + 0x015B_4B71, &AT_3F_OLD, larp_light_at_3f as *const () as usize);
+            let h2 = larp_loader::call_site(base + 0x015B_58AE, &AT_47_OLD, light_at_47 as *const () as usize);
+            let h3 = larp_loader::call_site(base + 0x015B_5C66, &AT_49_OLD, larp_light_at_49 as *const () as usize);
+            let h4 = larp_loader::call_site(base + 0x015B_6207, &AT_49B_OLD, light_at_49b as *const () as usize);
+            let h5 = larp_loader::call_site(base + 0x015B_644A, &AT_4E_OLD, light_at_4e as *const () as usize);
+            match (free_ok, h1, h2, h3, h4, h5) {
+                (Ok(()), Ok(()), Ok(()), Ok(()), Ok(()), Ok(())) => {
+                    SPLIT_INSTALLED.store(true, Ordering::Release);
+                    match larp_loader::call_site(base + 0x015B_63B4, &AT_63B4_OLD, larp_light_at_63b4 as *const () as usize) {
+                        Ok(()) => {
+                            SPLIT_3WAY_INSTALLED.store(true, Ordering::Release);
+                            tracing::info!("lighting split: three parts (A = 0x3e..0x48, B = 0x49..0x15b63b4, C = 0x15b63ab..0x53)");
+                        }
+                        Err(e) => tracing::warn!("lighting split: the third part's hook not placed ({e}); two parts"),
+                    }
+                }
+                res => tracing::warn!("lighting split: a hook not placed, no split: {res:?}"),
+            }
+        }
+    }
+    tracing::info!("subrender LPT: the {LPT_HOISTED} heaviest phases of a batch first");
 }
 
 /// The function of `reset` as it was.
@@ -722,7 +1462,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        install_lpt_scheduler(s, base);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -756,9 +1499,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            install_lpt_scheduler(s, base);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
@@ -897,5 +1643,57 @@ mod tests {
         }
         // Subsequent TLS lookup returns the exact same pointer.
         assert_eq!(track_cell(entry, 5, 0), p0);
+    }
+
+    #[test]
+    fn the_heaviest_phases_go_first_and_the_rest_keep_their_order() {
+        let tasks = [(10, 0), (11, 30), (12, 5), (13, 30), (14, 0), (15, 90)];
+        let mut out = [0; 6];
+        hoist(&tasks, 2, &mut out);
+        assert_eq!(out, [15, 11, 10, 12, 13, 14]);
+        // No more than have a weight; more asked than there are.
+        hoist(&tasks, 9, &mut out);
+        assert_eq!(out, [15, 11, 13, 12, 10, 14]);
+        hoist(&tasks, 0, &mut out);
+        assert_eq!(out, [10, 11, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn the_lighting_parts_go_right_after_the_lighting_phase_across_the_ring_end() {
+        const BASE: usize = 0x1000_0000;
+        // Phases: dep_sem, fn_ptr, this, arg | id << 32.
+        let phase = |f: usize, id: u64| Box::leak(Box::new([0usize, f, 0x77, (0x55 | (id << 32)) as usize]));
+        let other = [phase(BASE + 0x100, 2), phase(BASE + 0x200, 3), phase(BASE + 0x300, 4), phase(BASE + 0x400, 5)];
+        let lighting = phase(BASE + 0x015B_4AA0, 1);
+        let flags: &'static [u32; 2] = Box::leak(Box::new([0, 1]));
+        let list: &'static mut [usize] = Box::leak(vec![0usize; 0x600 / 8].into_boxed_slice());
+        let at = |slot: usize| (0x50 / 8) + slot;
+        // Read index 125, five queued in slots 126, 127, 0, 1, 2.
+        let queued = [other[0].as_ptr() as usize, lighting.as_ptr() as usize, other[1].as_ptr() as usize, other[2].as_ptr() as usize, other[3].as_ptr() as usize];
+        for (j, &p) in queued.iter().enumerate() {
+            list[at((125 + 1 + j) % 128)] = p;
+        }
+        let words = list.as_mut_ptr() as usize;
+        // SAFETY: the fake list, as long as the fields read.
+        unsafe {
+            *((words + 0x450) as *mut u32) = 2;
+            *((words + 0x454) as *mut u32) = 125;
+            *((words + 0x458) as *mut u32) = 5;
+            *((words + 0x530) as *mut usize) = flags.as_ptr() as usize;
+        }
+        SPLIT_3WAY_INSTALLED.store(true, Ordering::Release);
+        assert_eq!(inject_lighting_split(words, BASE), (true, true));
+        let (b, c) = ((&raw const PART_B_PHASE) as usize, (&raw const PART_C_PHASE) as usize);
+        let slots: Vec<usize> = (0..7).map(|j| list[at((125 + 1 + j) % 128)]).collect();
+        assert_eq!(slots, [queued[0], queued[1], b, c, queued[2], queued[3], queued[4]]);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(*((words + 0x450) as *const u32), 4);
+            assert_eq!(*((words + 0x458) as *const u32), 7);
+            let (pb, pc) = (&raw const PART_B_PHASE, &raw const PART_C_PHASE);
+            assert_eq!(((*pb).this_ptr, (*pb).arg_u32), (0x77, 0x55));
+            assert_eq!((*pc).fn_ptr, lighting_part_c_entry as *const () as usize);
+        }
+        SPLIT_3WAY_INSTALLED.store(false, Ordering::Release);
     }
 }
