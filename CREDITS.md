@@ -1,20 +1,22 @@
-# Credits & Attribution (funk-larp)
+# Credits & Attribution (slarpfest)
 
-**funk-larp** is a modified fork of **larp**, released under the **GNU General Public License v3.0 or later** (`LICENSE`).
+**slarpfest** is a modified fork of **funk-larp** `v1.3.1` (by **funkyraptorzz**, [funkyraptorzz/funk-larp](https://github.com/funkyraptorzz/funk-larp)), itself a modified fork of **larp**, released under the **GNU General Public License v3.0 or later** (`LICENSE`). Five replacement shaders from Dagorhir are under the **GNU Affero General Public License v3.0** (`LICENSE-AGPL-3.0`; below).
 **No copyrighted game files, game code, or game assets are included in this repository or its releases.**
 
-FUNK stands on the shoulders of an extraordinary open-source community. Every upstream project and contributor whose code or ideas are included is credited below:
+slarpfest and FUNK stand on the shoulders of an extraordinary open-source community. Every upstream project and contributor whose code or ideas are included is credited below:
 
 ## Upstream Base
 - **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)) — the original Xbox Series compatibility layer on Windows.
 - **LarpCity (`larpcity/larp` v1.2.6-rc.1 + PRs #2811, #2095, #2586)** ([larpcity/larp](https://github.com/larpcity/larp)) — upstream base (`v1.2.5` + all 17 reviewed `v1.2.6-rc.1` fixes + approved `PR #2811` by `cafeoh` & `PoPoGH` fixing NVIDIA mesh-shader stale user-data flickering, approved `PR #2095` by `egemego` fixing RDNA2 ISA/`v_interp_*_f16` lowering, and `PR #2586` by `aptenstudio` & `janvitos` putting 10 tiled shadow + hair shadow shaders into `LanePairs`), D3D12.X translation, lock-free GPU hot paths (`regions`/`bufobj`/`finals`/`heapfeed`/`ownedslab`), sparse tile unmap ordering (`#2378`), enhanced barrier sync/access validation (`#2389`), Streamline FG history resets (`#590`), RT packed index buffer sizing (`#2282`), held fence ref safety (`#3033`), presenter-window Raw Input routing (`#2772`), tiered WDDM residency, 27% faster Wave32 shader translation (`#2233`), warm manifest & zero-copy pipeline catalog (`#1997`/`#2007`), 1024-pt real-FFT DSP convolution (`#1824`), cache-line coalesced texture detiling (`#1716`), full DualSense touchpad/trigger/lightbar/haptics suite, and all community stability/input fixes by all upstream contributors.
 
-## Ported Community Forks & Patches (GPL-3.0-or-later)
+## Ported Community Forks & Patches (GPL-3.0-or-later unless stated)
 - **larp-dilih (`DropItLikeItsHot` v1.2.3, v1.2.4.x)** ([RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)) — ParkerMcI and contributors:
   - From 1.2.4.2 (`6b9db2a`): frame generation's depth and motion-vector copies taken in turn (four pairs, against Streamline's cross-queue read), FSR frame generation in place of DLSS's where it was never there (RTX 20/30, GTX; DLSS upscaling kept), and HDR10 (PQ) for DLSS-G's and FSR frame generation's colour.
   - Whole-wave shader rules for deferred lighting (`f0c91b4d2578f5bf`) and 64-lane RT local shadows trace (`eb9a057a81d18c42`), `OPT_PASSES`, and `LARP_SHADER_SAVE_ONLY` (community shadow patch via `nullpaste.org/rAgI_uV_eEkj`).
   - Verified runtime downloader `scripts/get-runtime.ps1` (PR #198 by `c0ldpiston`).
   - Curated & benchmarked ports of `GIMZZY v3`, `cnf-extras`, and `ZerefDragnee1l` DLSS NaN/Inf guard.
+- **Dagorhir** ([dagorhir-larpiest/dagorhir](https://github.com/dagorhir-larpiest/dagorhir), AGPL-3.0) by **dagorhir-larpiest**, commit `fb062d1`, five replacement shaders taken unchanged after an A/B (their files keep the AGPL-3.0, `LICENSE-AGPL-3.0`):
+  - `6d7fe7745ab9c6d8` ray-traced V-buffer ray binning, `5cf00dc39042edaf` local-light shadow masks, `6318f669e4f17d65` final composite (FP16), `f8425d3c03df62a0` face network matrix multiply (FP16), `398971d1222d8f95` deferred ped material.
 - **SomeRandomGame** ([NoneNameDev/SomeRandomGame](https://github.com/NoneNameDev/SomeRandomGame), GPL-3.0-or-later) by **NoneNameDev** ("Nikz"), commit `bb956c5`, ported selectively:
   - Replacement shaders for `WindNew:CS_ProjectionIteration` (`a25ed0e3d4d521ba`: one group barrier in place of the wave32 LDS meetings, native NaN tests) and `postfx:CS_DepthUpscale` (`53bf43a0abccda0e`), rebased onto `view_heap_layout.hlsli` and this translator's arithmetic.
   - The offline translator's hash filter, as `larp translate --only <hash> [--save-containers <dir>]`.

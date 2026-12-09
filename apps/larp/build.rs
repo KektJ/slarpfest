@@ -103,6 +103,18 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// True if the source asks for `-enable-16bit-types` in its leading comment
+/// (`// dxc: ... -enable-16bit-types`, in its first eight lines; from
+/// Dagorhir's build). Opting in per file leaves every other replacement's
+/// container as it was.
+fn wants_16bit_types(source: &str) -> bool {
+    source
+        .lines()
+        .take(8)
+        .filter_map(|l| l.trim().strip_prefix("// dxc:"))
+        .any(|opts| opts.split_whitespace().any(|o| o == "-enable-16bit-types"))
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -112,10 +124,14 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    use_16bit: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if use_16bit {
+        command.arg("-enable-16bit-types");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -165,7 +181,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -192,6 +208,7 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let use_16bit = wants_16bit_types(&source);
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
         ]
@@ -208,7 +225,7 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, use_16bit));
         }
     }
     if !jobs.is_empty() {
@@ -224,10 +241,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, use_16bit)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, use_16bit) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

@@ -1,4 +1,4 @@
-﻿# Universal launcher for FUNK (fork of larp).
+﻿# Launcher for slarpfest (a fork of funk-larp, itself a fork of larp).
 # Works on Intel Core Ultra (hybrid), Core i5/i7/i9, and AMD Ryzen 5/7/9 CPUs.
 param(
     [switch]$Intro,
@@ -7,7 +7,14 @@ param(
     [string]$Resolution,
     [string]$FrameRate,
     [string]$Cores,
-    [string]$RecordingThreads
+    [string]$RecordingThreads,
+    # For testing: another shader folder under bin\, the GPU the limit (DLAA, no frame
+    # generation), and a log of its own name (the one before kept as <name>.prev.log).
+    [string]$ShaderReplace = 'shader-replace',
+    [switch]$GpuBound,
+    # The CPU the limit instead (DLSS ultra performance, no frame generation): for testing CPU-side changes.
+    [switch]$CpuBound,
+    [string]$LogName = 'play'
 )
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
@@ -108,7 +115,7 @@ if ($Profile -and -not $FrameRate) { $opt['frame_rate'] = '60' }
 # Start with a clean LARP_* environment.
 Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
 
-$funkRoot = Join-Path $env:LOCALAPPDATA 'funk-larp'
+$appRoot = Join-Path $env:LOCALAPPDATA 'slarpfest'
 $localCache = Join-Path $here 'cache'
 $localData  = Join-Path $here 'data'
 if ($opt['cache_dir'] -in @('portable', 'local')) {
@@ -118,7 +125,7 @@ if ($opt['cache_dir'] -in @('portable', 'local')) {
 } elseif (Test-Path -LiteralPath $localCache -PathType Container) {
     $env:LARP_CACHE_DIR = $localCache
 } else {
-    $env:LARP_CACHE_DIR = Join-Path $funkRoot 'cache'
+    $env:LARP_CACHE_DIR = Join-Path $appRoot 'cache'
 }
 if ($opt['data_dir'] -in @('portable', 'local')) {
     $env:LARP_DATA_DIR = $localData
@@ -127,7 +134,7 @@ if ($opt['data_dir'] -in @('portable', 'local')) {
 } elseif (Test-Path -LiteralPath $localData -PathType Container) {
     $env:LARP_DATA_DIR = $localData
 } else {
-    $env:LARP_DATA_DIR = Join-Path $env:APPDATA 'funk-larp\data'
+    $env:LARP_DATA_DIR = Join-Path $env:APPDATA 'slarpfest\data'
 }
 
 # Core & runtime setup.
@@ -141,7 +148,19 @@ if ($opt['fg_backend'] -eq 'streamline' -and (Test-Path -LiteralPath $slInterpos
 }
 if (Test-Path -LiteralPath (Join-Path $bin 'dlss\nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = Join-Path $bin 'dlss' }
 if (Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_loader_dx12.dll')) { $env:LARP_FSR_PATH = Join-Path $bin 'fsr' }
-$env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace'
+$env:LARP_SHADER_REPLACE = Join-Path $bin $ShaderReplace
+if (-not (Test-Path -LiteralPath $env:LARP_SHADER_REPLACE -PathType Container)) { throw "Shader folder not found: $($env:LARP_SHADER_REPLACE)" }
+if ($GpuBound -and $CpuBound) { throw 'Pick one of -GpuBound and -CpuBound.' }
+if ($GpuBound) {
+    $env:LARP_UPSCALER = 'dlss'
+    $env:LARP_UPSCALER_SCALE = 'native'
+    $env:LARP_FRAME_GENERATION = 'off'
+}
+if ($CpuBound) {
+    $env:LARP_UPSCALER = 'dlss'
+    $env:LARP_UPSCALER_SCALE = 'ultra performance'
+    $env:LARP_FRAME_GENERATION = 'off'
+}
 
 if ($opt['dlss_preset'] -and $opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
 if ($opt['descriptor_stripes'] -and $opt['descriptor_stripes'] -ne 'default') { $env:LARP_DESCRIPTOR_STRIPES = $opt['descriptor_stripes'] }
@@ -193,9 +212,13 @@ if ($opt['interp_high_half'] -eq 'on') { $env:LARP_INTERP_HIGH_HALF = '1' }
 if ($opt['trainer'] -eq 'on') { $env:LARP_TRAINER = '1' }
 $env:LARP_STALL_S = '5'
 
-$logs = Join-Path $funkRoot 'logs'
+$logs = Join-Path $appRoot 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
-$log = Join-Path $logs 'play-funk.log'
+$log = Join-Path $logs "$LogName.log"
+# A test run's log is kept, not overwritten: the one before goes to <name>.prev.log.
+if ($LogName -ne 'play' -and (Test-Path -LiteralPath $log)) {
+    Move-Item -LiteralPath $log -Destination (Join-Path $logs "$LogName.prev.log") -Force
+}
 
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
@@ -219,12 +242,13 @@ try {
     }
 } catch {}
 
-Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
+Write-Host 'slarpfest (portable x86-64-v3 build)' -ForegroundColor Cyan
 Write-Host "  game:       $title ($(if ($SeriesS) { 'Series S' } else { 'Series X' }))"
 Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']), vsync=$($opt['vsync']))"
 Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_threads']), fg=$(if ($env:LARP_FG_BACKEND) { $env:LARP_FG_BACKEND } else { 'ngx-builtin' }), wait=$($opt['pipeline_wait_ms'])ms/drop=$($opt['pipeline_drop_ms'])ms"
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
+Write-Host "  shaders:    $($env:LARP_SHADER_REPLACE)$(if ($GpuBound) { ' (DLAA, no frame generation)' })$(if ($CpuBound) { ' (DLSS ultra performance, no frame generation)' })$(if ($Profile) { ', card times on' })"
 Write-Host "  log:        $log"
 if ($nvHeapDefault) {
     Write-Host ''
