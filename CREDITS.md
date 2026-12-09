@@ -21,9 +21,6 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
 - **LarpCeption** ([larpalpatin/LarpCeption](https://github.com/larpalpatin/LarpCeption), GPL-3.0) by **REA**, ported selectively and reworked:
   - The view heap pass's range index, kept spans and shared copy-on-write held set (`53abddc`, `f4064c7`), and host textures for mip and loaded levels made on the streaming workers (`28cdbec`).
   - The lighting phase in three parts on three workers and the heaviest phases of a batch first (`c884a225`, `5794626b`, `fd510ef3`).
-- **larp frontier** ([cuddlyblanket/larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier/), GPL-3.0-or-later), commit `78119f6`, three test switches ported (off by default), themselves from **bandaid** ([dasidk/bandaid](https://github.com/dasidk/bandaid), GPL-3.0-or-later):
-  - In-place copies of the fed graphics heap (`LARP_INPLACE`): the card's copy engine reads the title's physical-page sections where they lie, the opening and placing after **jaxe**'s `inplace.rs`.
-  - DirectStorage zlib streams inflated by libdeflate (`LARP_INFLATE=libdeflate`) and Opus packets decoded by libopus (`LARP_OPUS=lib`), both built from source (`crates/larp-deflate`, `crates/larp-opus`).
 - **gimzzylarpv4** by **Gimzzy** (GPL-3.0-or-later), ported selectively:
   - NaN/Inf guards in the projected decal replacement shaders (`1f1fbd86759b3da2`, `b96880482a17f632`, `e4a9f58e3acfcf7b`, `c4183d3cbee28e8e`) and the final composite (`7c649c422f6208e4`), rebased onto `view_heap_layout.hlsli`.
   - The `WaveWide` rule for `CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620618869072a85`, flat 16 px blocks in local shadows).
@@ -45,10 +42,6 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
 - Hybrid topology scheduler (`cores = hybrid` / auto-promotion under `cores = fast` for `<14` P-thread Intel hybrid CPUs like Core Ultra 7 265KF / 285K while preserving `BindFast` on 16-P-thread Intel i9 & dual-CCD Ryzen 9 X3D and `Free` on uniform CPUs).
 - Static load-time Zen 2 ISA patcher (`clzero`, `monitorx`/`mwaitx`, SSE4a `insertq` on non-AMD CPUs; automatic no-op on AMD Ryzen).
 - Sub-millisecond hybrid sleep+spin frame pacer (`sleep_precise`) with `frame_rate` pacing floor (`30`/`40`/`60` Hz clamp fixing 40 FPS indoor fast-forward without speeding up cutscenes), `kernel::SetThreadPriority` → `placement` delegation + `recordside` non-clobbering thread-class preservation under hybrid P-core hints, controller + map/F10 cursor auto-hide & immediate capture sync (`WM_APP_SYNC_CURSOR`), opt-in RT & copy-queue tuning (`LARP_RT_FAST_BUILD`, `LARP_DIRECT_COPY_KB`, `LARP_EARLY_COPY_KICK`, split RT `cardzones` telemetry), expanded native Ultrawide presets (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440`), commit-guard recovery hysteresis, `mimalloc` commit purging, Blackwell decoupled BVH 16B loads (`LARP_BVH_VEC16`), opt-in `LARP_REFLEX_SLEEP=0`, startup gameplay hot-set pipeline pre-warmer, quad-variant fallback, `LARP_PIPELINE_DROP_MS`, live F10 color grading presets/sliders with Streamline HUD-less exclusion, and 5x/6x RTX 50-series MFG support.
-
-## Third-Party Sources (Built In)
-- **libdeflate 1.27** (Eric Biggers, MIT, `third-party/libdeflate-1.27/COPYING`) — for `LARP_INFLATE`.
-- **Opus 1.5.2** (Xiph.Org Foundation and contributors, BSD-3-Clause, `third-party/opus-1.5.2/COPYING`) — for `LARP_OPUS`.
 
 ## Third-Party Runtimes (Downloaded Separately via `setup-runtime.cmd`)
 FUNK releases do not bundle unlicensed third-party binaries. `scripts/get-runtime.ps1` downloads official, signature/SHA-256-verified files directly from upstream:
