@@ -3323,7 +3323,7 @@ fn create() -> windows::core::Result<Host> {
         }
         tracing::info!(
             build = build_name(),
-            "funk-larp (github.com/funkyraptorzz/funk-larp; based on LarpCity v1.2.6-rc.1): larp build {}",
+            "{PRODUCT} (based on funk-larp and LarpCity v1.2.6-rc.1): build {}",
             build_name()
         );
         let native = !on_wine();
@@ -15830,7 +15830,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | funk-larp {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | {PRODUCT} {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -15862,6 +15862,10 @@ impl Meter {
 /// The release this executable was built as, for the window's caption and the log: what
 /// `LARP_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
 /// "dev" for any other build.
+/// The product's name, in the log's first lines and the window's title.
+pub const PRODUCT: &str = "slarpfest";
+
+/// The build's label: `LARP_BUILD` at compile time (a release's version, such as `v1.0.0`), else `dev`.
 pub fn build_name() -> &'static str {
     match option_env!("LARP_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),

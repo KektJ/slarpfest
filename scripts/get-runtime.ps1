@@ -1,6 +1,6 @@
-﻿# Downloads official, signature/SHA-256-verified runtime DLLs for FUNK (larp.exe).
+﻿# Downloads official, signature/SHA-256-verified runtime DLLs for slarpfest (larp.exe).
 # Ported from larp-dilih (RicerBoy/DropItLikeItsHot, PR #198 by c0ldpiston, GPL-3.0-or-later)
-# and adapted to work in both standalone FUNK release folders and source checkouts.
+# and adapted to work in both standalone slarpfest release folders and source checkouts.
 #
 #   D3D12\D3D12Core.dll, D3D12\d3d12SDKLayers.dll  — Microsoft Agility SDK (signed by Microsoft)
 #   SDL3.dll                                       — SDL 3 win32-x64 (SHA-256 pinned)
@@ -12,7 +12,7 @@ param(
     [string]$AgilityVersion = '1.620.2',
     [string]$SdlVersion = '3.4.22',
     [string]$StreamlineVersion = '2.14.16',
-    [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'funk-larp\cache' }) 'downloads'),
+    [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'slarpfest\cache' }) 'downloads'),
     [switch]$Force,
     [switch]$NoFsr,
     [switch]$Dlss,

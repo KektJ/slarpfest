@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title funk-larp - Fix NVIDIA Shader Heap (0x887A0005)
+title slarpfest - Fix NVIDIA Shader Heap (0x887A0005)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 

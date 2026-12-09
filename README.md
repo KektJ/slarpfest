@@ -1,17 +1,31 @@
-# funk-larp — Smoothness & Hybrid-CPU Fork of `larp`
+# slarpfest — a fork of funk-larp
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.6-rc.1`**) focused on **flat frame pacing, zero stutter, rock-solid visuals, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
+**slarpfest** is an open-source fork of [funk-larp](https://github.com/funkyraptorzz/funk-larp) `v1.3.1`, itself a community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.6-rc.1`**). It keeps everything funk-larp does for flat frame pacing, stutter, memory stability and hybrid CPUs, and adds the newest upstream fixes and the measured winners of other forks (below).
 
-> **Hardware note:** FUNK was built, tuned, and stress-tested on an **Intel Core Ultra 7 265KF (8 P-cores + 12 E-cores, no HT) + NVIDIA RTX 5070 Ti 16 GB + 32 GB DDR5**.
-> Public releases are compiled with portable **`x86-64-v3`** (AVX2/FMA) and **auto-detect Intel Core i5/i7/i9, Core Ultra, and AMD Ryzen CPUs** out of the box — see the [CPU & GPU Guide](#cpu--gpu-guide) below!
+> Releases are compiled with portable **`x86-64-v3`** (AVX2/FMA) and **auto-detect Intel Core i5/i7/i9, Core Ultra, and AMD Ryzen CPUs** out of the box — see the [CPU & GPU Guide](#cpu--gpu-guide) below.
 
 **This repository and its releases contain NO game files, game code, or game assets.** You must supply your own copy of the game. Full upstream attribution is in [CREDITS.md](CREDITS.md).
 
 ---
 
-## What's Inside FUNK
+## What's New in slarpfest v1.0.0 (over funk-larp v1.3.1)
+
+- **Faster replacement shaders from Dagorhir** (five, kept after an A/B; together about **3.5–4 ms a frame less GPU time** at DLAA 3440×1440):
+  - `6d7fe7745ab9c6d8` ray-traced V-buffer ray binning: about 2.3 ms → under 0.35 ms (no `precise`, wave-uniform table loads, merged loads, debug counters compiled out, procedural primitives skipped).
+  - `5cf00dc39042edaf` local-light shadow masks, `6318f669e4f17d65` final composite (FP16), `f8425d3c03df62a0` face network matrix multiply (FP16), `398971d1222d8f95` deferred ped material: about 0.25–0.5 ms each.
+- **Latest LarpCity fixes** (merged `larpcity/larp` main at `4cca837`): DirectStorage archives read about 4× faster (a file handle per worker), descriptor stage tables swept outside the submit lock, stair-stepped tiled shadow edges on 32-lane NVIDIA fixed, SSR reflections no longer resolve in 4×4 squares, stale NVIDIA static-sampler pipeline blobs passed over, world LOD scale held at `lod_scale`, CPU reverb bypass, spatial audio fallback, Classic PC aircraft throttle on W/S, and many crash and safety fixes.
+- **Frame generation from larp-dilih 1.2.4.2**: depth and motion-vector copies taken in turn (four pairs), FSR frame generation on cards where DLSS-G never was (RTX 20/30, GTX; DLSS upscaling kept), and HDR10 (PQ) for both DLSS-G and FSR frame generation.
+- **CPU work off the submitting thread from LarpCeption (REA)**: mip textures made on the streaming workers, a cheaper view heap pass, and the lighting phase split in three across three workers with the heaviest phases first.
+- **Replacement shaders from SomeRandomGame**: `CS_ProjectionIteration` (wind) and `CS_DepthUpscale`, plus `larp translate --only <hash>` for checking one program offline.
+- **Launcher test options** (`bin\launch-slarpfest.ps1`): `-Profile` (card times, 60 fps cap), `-GpuBound` (DLAA, no frame generation), `-CpuBound` (DLSS ultra performance, no frame generation), `-ShaderReplace <folder>` and `-LogName <name>` for side-by-side tests.
+
+**Cache: FULL** coming from funk-larp — the shader translator and replacement shaders changed, so the first launch recompiles.
+
+---
+
+## What slarpfest Keeps From funk-larp
 
 FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1.2.6-rc.1` Cache: NONE fixes) with our custom pacing/CPU/GPU work and the measured winners of **`larp-dilih 1.2.3`**, **`GIMZZY v3.0.0`**, **`cnf-extras`**, **`Whiplash`**, and **`Darner`**:
 
@@ -56,12 +70,12 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
 
 ## Quick Start (Release ZIP)
 
-1. **Unzip** `funk-larp-v1.3.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
-   - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`.
+1. **Unzip** `slarpfest-v1.0.0-win64.zip` into its own folder (e.g. `C:\Games\slarpfest\`).
+   - *Coming from funk-larp:* copy your saves (`%APPDATA%\funk-larp\data\7952987A\`, or your funk folder's `data\7952987A\`) into `%APPDATA%\slarpfest\data\7952987A\` (or a `data\` folder beside the launchers, which slarpfest then uses). Your `game-dir.txt` can be copied over too.
    - *Upgrading from `v1.0.0` / `v1.1.0` / `v1.2.x`:* **replace your entire `bin\` folder (including `bin\shader-replace\`) and update `options.ini`** so `pipeline_wait_ms = 0`, `pipeline_drop_ms = 0`, `rt_fast_build = off`, and `memory_waterfall = off`. Your saves & shader cache carry over automatically!
 2. **Download official runtime DLLs & apply NVIDIA crash fix:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub, and offers to raise NVIDIA's shader heap from 512 MiB to 2048/1024 MiB so you don't hit `exit -2005270523` / `0x887A0005` crashes after the loading screen).
    - *NVIDIA `0x887A0005` (`-2005270523`) crash fix:* if you skipped the prompt during setup or upgraded from an older version, double-click **`fix-nvidia-crash.cmd`** once (sets `bin\larp.exe nv-profile --mb 2048`, or `1024` on 8–10 GB cards). You can also check/change it live in **F10**.
-   - *Optional for RTX 40/50 Streamline MFG:* if you want NVIDIA Streamline Frame Generation (`fg_backend = streamline`), copy NVIDIA's `streamline\` folder (`sl.interposer.dll` + plugins) into `bin\streamline\`. Otherwise FUNK automatically uses built-in NGX DLSS Frame Generation!
+   - *Streamline (RTX 40/50 multi-frame generation):* `setup-runtime.cmd` also fetches NVIDIA's signed Streamline SDK into `bin\streamline\`; with `fg_backend = streamline` it is used, otherwise slarpfest uses the built-in NGX DLSS Frame Generation.
 3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`** / **`play-ultrawide.cmd`** for 3440×1440, or **`play-series-s.cmd`** on 8–12 GB GPUs). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
    - **Screen tearing without Frame Gen:** set `vsync = on` in `options.ini` (`off` by default for lowest latency with G-SYNC / Frame Gen).
    - **8–12 GB GPUs hitting `0x887A0005`:** use **`play-series-s.cmd`** and set `stream_budget = 2500` in `options.ini`.
@@ -82,7 +96,7 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
 | **AMD Radeon (RX 6000 / 7000 / 9000)** | `memory_waterfall = off` (default — avoids RX 9070 XT `amdxc64.dll` compile crashes), `dlss_preset = default` (uses FSR automatically) |
 
 ### Recommended `settings.ini` for Locked 40 × 2× (80 FPS) on RTX 5070 Ti / 4080+
-Edit `%APPDATA%\funk-larp\data\7952987A\settings.ini` (or toggle live in the **F10** menu):
+Edit `%APPDATA%\slarpfest\data\7952987A\settings.ini` (or toggle live in the **F10** menu):
 ```ini
 frame_rate = 40
 upscaler = dlss
@@ -97,11 +111,11 @@ rt_local_shadows = low
 
 ## Building From Source & Verifying Releases
 
-Anyone can inspect the code and compile FUNK from scratch (Rust 1.94+ / MSVC toolchain):
+Anyone can inspect the code and compile slarpfest from scratch (Rust 1.94+ / MSVC toolchain):
 
 ```powershell
-git clone https://github.com/funkyraptorzz/funk-larp.git
-cd funk-larp
+git clone https://github.com/KektJ/slarpfest.git
+cd slarpfest
 # Portable build (works on any AVX2 Intel/AMD CPU):
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
 cargo build --release --bin larp
@@ -143,5 +157,11 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 
 ---
 
+### Making a release package
+
+`scripts\package-release.ps1 -Version 1.0.0` builds `larp.exe` (portable `x86-64-v3`, its window and log naming the version), compiles the replacement shaders, and writes `dist\slarpfest-v1.0.0-win64.zip` (the whole folder), `dist\slarpfest-v1.0.0-win64-UPDATE.zip` (`bin\` only, over an existing folder), the source at that commit and `SHA256SUMS.txt`. No runtime DLLs are packed: users fetch them with `setup-runtime.cmd`.
+
+---
+
 ## License
-GNU General Public License v3.0 or later — see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
+GNU General Public License v3.0 or later — see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md). Five replacement shaders (`shaders/replace/` `6d7fe7745ab9c6d8`, `5cf00dc39042edaf`, `6318f669e4f17d65`, `f8425d3c03df62a0`, `398971d1222d8f95`) come from Dagorhir under the GNU Affero General Public License v3.0 (`LICENSE-AGPL-3.0`), which GPL-3.0 section 13 allows combining with; those files keep the AGPL's terms.
