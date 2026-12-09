@@ -379,8 +379,27 @@ impl Feed {
         }
     }
 
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
+    /// `LARP_INPLACE` (`crate::inplace`, larp frontier, from bandaid): the copies of `[from, to)` queued from title
+    /// memory where it lies, with no bytes taken and no upload memory: each reads a buffer placed in the section the
+    /// view shows, at the copy's execution. False, and nothing queued, unless `sources` (in address order, one run
+    /// after another) cover every byte of `[from, to)`: the range then goes up as before.
+    fn queue_in_place(&mut self, start: usize, from: usize, to: usize, sources: &[crate::inplace::Source]) -> bool {
+        if !covers(sources.iter().map(|s| (s.at, s.at + s.len as usize)), from, to) {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            take(from, model[from - start..to - start].as_mut_ptr(), to - from);
+        }
+        for s in sources.iter().filter(|s| s.at < to && s.at + s.len as usize > from) {
+            let (lo, hi) = (from.max(s.at), to.min(s.at + s.len as usize));
+            self.push_queued(s.buffer.clone(), s.offset + (lo - s.at) as u64, None, (lo - start) as u64, (hi - lo) as u64);
+            crate::inplace::counted_in_place((hi - lo) as u64);
+        }
+        true
+    }
+
+    /// Title bytes `[from, to)` of the heap into upload memory, and their    /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
@@ -617,8 +636,22 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
-/// These bytes of title memory, `[address, address + len)`, are final now
-/// (`event`: what the title's announcement was). Cut to the heap's range:
+/// Whether `runs` (`[a, b)` in address order) cover every byte of `[from, to)` with no gap.
+fn covers(runs: impl Iterator<Item = (usize, usize)>, from: usize, to: usize) -> bool {
+    let mut at = from;
+    for (a, b) in runs {
+        if a > at {
+            break;
+        }
+        at = at.max(b);
+        if at >= to {
+            return true;
+        }
+    }
+    at >= to
+}
+
+/// These bytes of title memory, `[address, address + len)`, are final now/// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
 /// now, ahead of the next host submission; what lies in the card's own
 /// ranges ([`cards_own`]) is refused (counted). Before the card buffer is
@@ -641,6 +674,14 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // `LARP_INPLACE` (larp frontier, from bandaid; off unless set): a cache write-back's or a transient release's
+    // range, if views of sections committed whole show all of it, is copied from where it lies; worked out before
+    // the feed's lock (the views' lock and the host's calls), used under it.
+    let mut in_place: Vec<crate::inplace::Source> = Vec::new();
+    let in_place_ok = stop != 0
+        && matches!(event, Event::WriteBack | Event::TransientRelease)
+        && crate::inplace::on()
+        && crate::inplace::sources(address.max(start), end.min(stop) - address.max(start), &mut in_place);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -666,7 +707,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             // both scanning and any heap allocation while holding `FEED`.
             let skip_idx = feed.cards_own.partition_point(|&(_, b)| b <= from);
             if feed.cards_own.get(skip_idx).is_none_or(|&(a, _)| a >= to) {
-                match feed.queue(start, from, to, &mut made) {
+                let queued = if in_place_ok && feed.queue_in_place(start, from, to, &in_place) {
+                    Ok(())
+                } else {
+                    feed.queue(start, from, to, &mut made)
+                };
+                match queued {
                     Ok(()) => {
                         kept = to - from;
                         count(2 * event as usize, 1);
@@ -683,7 +729,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             } else {
                 let pieces = outside(from, to, &feed.cards_own[skip_idx..]);
                 for (a, b) in pieces {
-                    match feed.queue(start, a, b, &mut made) {
+                    let queued = if in_place_ok && feed.queue_in_place(start, a, b, &in_place) {
+                        Ok(())
+                    } else {
+                        feed.queue(start, a, b, &mut made)
+                    };
+                    match queued {
                         Ok(()) => {
                             kept += b - a;
                             count(2 * event as usize, 1);
@@ -1862,6 +1913,19 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 mod tests {
     use super::*;
 
+    /// `LARP_INPLACE`: a range goes up in place only if its sources leave no byte of it out.
+    #[test]
+    fn in_place_sources_must_cover_the_whole_range() {
+        let runs = [(0x100, 0x200), (0x200, 0x280), (0x300, 0x400)];
+        assert!(covers(runs.iter().copied(), 0x100, 0x280));
+        assert!(covers(runs.iter().copied(), 0x180, 0x220));
+        assert!(covers(runs.iter().copied(), 0x300, 0x400));
+        assert!(!covers(runs.iter().copied(), 0x100, 0x300), "0x280..0x300 is in no source");
+        assert!(!covers(runs.iter().copied(), 0x80, 0x200), "starts before the first source");
+        assert!(!covers(runs.iter().copied(), 0x300, 0x401), "ends past the last");
+        assert!(!covers(std::iter::empty(), 0x100, 0x101));
+        assert!(covers(std::iter::empty(), 0x100, 0x100), "nothing to cover");
+    }
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut at = from;

@@ -166,7 +166,64 @@ struct State {
     pcm_scratch: Vec<f32>,
     keep: bool,
     /// Pooled deactivated Opus decoders by channel count (`0` = mono, `1` = stereo).
-    spare: [Vec<OpusDecoder>; 2],
+    spare: [Vec<Dec>; 2],
+}
+
+/// An Opus decoder (ported from larp frontier, after bandaid, GPL-3.0-or-later): opus-pure's, as before, or with
+/// the test switch `LARP_OPUS=lib` the reference library, libopus 1.5.2 (`larp_opus`, built from its sources, its
+/// x86 fast paths chosen at run time), off by default until an A/B makes it the default or removes it. Where
+/// libopus can't make a decoder, opus-pure's is used. (opus-pure's decoder, the default, stays inline as before.)
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Dec {
+    Pure(OpusDecoder),
+    Lib(larp_opus::Decoder),
+}
+
+/// Whether `LARP_OPUS`'s value asks for libopus.
+fn libopus_wanted(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some(v) if ["lib", "libopus", "1", "on"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// `LARP_OPUS` asks for libopus; read once.
+fn opus_lib() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = libopus_wanted(std::env::var("LARP_OPUS").ok().as_deref());
+        tracing::info!(with = if on { "libopus 1.5.2" } else { "opus-pure" }, "audio decoder: Opus packets decoded (LARP_OPUS)");
+        on
+    })
+}
+
+impl Dec {
+    fn new(rate: i32, channels: usize) -> Option<Dec> {
+        if opus_lib()
+            && let Ok(d) = larp_opus::Decoder::new(rate as u32, channels)
+        {
+            return Some(Dec::Lib(d));
+        }
+        OpusDecoder::new(rate, channels).ok().map(Dec::Pure)
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Dec::Pure(d) => d.channels(),
+            Dec::Lib(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) -> Result<(), ()> {
+        match self {
+            Dec::Pure(d) => d.reset_state().map(|_| ()).map_err(|_| ()),
+            Dec::Lib(d) => d.reset_state().map_err(|_| ()),
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max: usize, pcm: &mut [f32]) -> Result<usize, ()> {
+        match self {
+            Dec::Pure(d) => d.decode(packet, max, pcm).map_err(|_| ()),
+            Dec::Lib(d) => d.decode(packet, max, pcm).map_err(|_| ()),
+        }
+    }
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -424,7 +481,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Dec>,
     converter: Option<Converter>,
 }
 
@@ -433,7 +490,7 @@ impl Stream {
         process: u32,
         channels: u32,
         start_pitch: f32,
-        spare: &mut [Vec<OpusDecoder>; 2],
+        spare: &mut [Vec<Dec>; 2],
     ) -> Option<Stream> {
         if !(1..=2).contains(&channels) {
             return None;
@@ -445,7 +502,7 @@ impl Stream {
                 let kept = spare[channels - 1]
                     .pop()
                     .and_then(|mut d| d.reset_state().is_ok().then_some(d));
-                Some(kept.map_or_else(|| OpusDecoder::new(48_000, channels), Ok).ok()?)
+                Some(kept.or_else(|| Dec::new(48_000, channels))?)
             }
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
@@ -707,7 +764,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Dec,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -727,7 +784,7 @@ fn decode_into_scratch<'a>(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Dec,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -1350,7 +1407,7 @@ mod tests {
         let mut packet = [0u8; 1500];
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
-        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut decoder = Dec::Pure(OpusDecoder::new(48_000, 1).unwrap());
         let mut scratch = Vec::new();
         let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
             .expect("first decode")
@@ -1365,6 +1422,56 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    /// `LARP_OPUS` asks for libopus only by name (or 1 / on); unset, empty or anything else keeps opus-pure.
+    #[test]
+    fn libopus_is_off_unless_asked_for() {
+        for v in [None, Some(""), Some("pure"), Some("0"), Some("off"), Some("x")] {
+            assert!(!libopus_wanted(v), "{v:?}");
+        }
+        for v in [Some("lib"), Some(" LibOpus "), Some("1"), Some("on")] {
+            assert!(libopus_wanted(v), "{v:?}");
+        }
+    }
+
+    /// libopus and opus-pure decode the same packets to the same frame counts and (both being the reference float
+    /// decoder) to nearly the same samples, mono and stereo, and both start again alike after a reset.
+    #[test]
+    fn libopus_decodes_as_opus_pure_does() {
+        for channels in [1usize, 2] {
+            let frames = 960;
+            let tone: Vec<f32> = (0..frames * channels)
+                .map(|i| {
+                    let pitch = 330.0 + 110.0 * (i % channels) as f32;
+                    ((i / channels) as f32 * pitch * std::f32::consts::TAU / 48_000.0).sin() * 0.4
+                })
+                .collect();
+            let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+            let packets: Vec<Vec<u8>> = (0..4)
+                .map(|_| {
+                    let mut packet = [0u8; 1500];
+                    let n = encoder.encode(&tone, frames, &mut packet).unwrap();
+                    packet[..n].to_vec()
+                })
+                .collect();
+            let mut pure = Dec::Pure(OpusDecoder::new(48_000, channels).unwrap());
+            let mut lib = Dec::Lib(larp_opus::Decoder::new(48_000, channels).unwrap());
+            assert_eq!(lib.channels(), channels);
+            for round in 0..2 {
+                for packet in &packets {
+                    let (mut a, mut b) = (vec![0f32; MAX_FRAMES * channels], vec![0f32; MAX_FRAMES * channels]);
+                    let n = pure.decode(packet, MAX_FRAMES, &mut a).unwrap();
+                    assert_eq!(lib.decode(packet, MAX_FRAMES, &mut b), Ok(n));
+                    assert_eq!(n, frames);
+                    let worst = a[..n * channels].iter().zip(&b[..n * channels]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+                    assert!(worst < 1e-3, "{channels} channels, round {round}: samples apart by {worst}");
+                }
+                assert!(pure.reset_state().is_ok() && lib.reset_state().is_ok());
+            }
+            let mut out = vec![0f32; MAX_FRAMES * channels];
+            assert!(lib.decode(&[0xFF, 0xFF, 0xFF], MAX_FRAMES, &mut out).is_err());
+        }
     }
 }
 
