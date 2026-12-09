@@ -20,6 +20,7 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
   - The offline translator's hash filter, as `larp translate --only <hash> [--save-containers <dir>]`.
 - **LarpCeption** ([larpalpatin/LarpCeption](https://github.com/larpalpatin/LarpCeption), GPL-3.0) by **REA**, ported selectively and reworked:
   - The view heap pass's range index, kept spans and shared copy-on-write held set (`53abddc`, `f4064c7`), and host textures for mip and loaded levels made on the streaming workers (`28cdbec`).
+  - The lighting phase in three parts on three workers and the heaviest phases of a batch first (`c884a225`, `5794626b`, `fd510ef3`).
 - **gimzzylarpv4** by **Gimzzy** (GPL-3.0-or-later), ported selectively:
   - NaN/Inf guards in the projected decal replacement shaders (`1f1fbd86759b3da2`, `b96880482a17f632`, `e4a9f58e3acfcf7b`, `c4183d3cbee28e8e`) and the final composite (`7c649c422f6208e4`), rebased onto `view_heap_layout.hlsli`.
   - The `WaveWide` rule for `CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620618869072a85`, flat 16 px blocks in local shadows).
