@@ -4976,6 +4976,76 @@ impl StepFrom {
     }
 }
 
+/// The buckets of a [`HeapHeldSet`]: a copy that joins or leaves the view
+/// heap pass's set makes only its bucket new, some 100 of 6,400 copies.
+pub(crate) const HEAP_HELD_BUCKETS: usize = 64;
+
+/// The bucket of [`HeapHeldSet`] a copy (by pointer) is in.
+#[inline]
+pub(crate) fn heap_held_bucket(key: usize) -> usize {
+    (((key >> 6).wrapping_mul(0x9e37_79b9_7f4a_7c15usize)) >> (usize::BITS - 6)) & (HEAP_HELD_BUCKETS - 1)
+}
+
+/// One bucket of a [`HeapHeldSet`].
+#[derive(Default)]
+pub(crate) struct HeapHeldBucket {
+    /// The copies, kept alive with the lists that hold the set.
+    pub(crate) shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Their pointers.
+    pub(crate) keys: FastSet<usize>,
+    /// The buffer objects of those that are uploaded copies.
+    pub(crate) uploaded: Vec<std::sync::Arc<crate::bufobj::Object>>,
+}
+
+/// What the once-per-frame view heap pass (`draw::State::heap_buffers`)
+/// has a list hold, shared by all lists until it changes: the copies whose
+/// card buffer is the layer's ([`HostList::hold_copy`] for each, some 6,250
+/// a frame, was a map insert, a hash in [`Touch::of`] and an `Arc` drop
+/// apiece), and the other copies with the span to refresh.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) struct HeapHeldSet {
+    pub(crate) buckets: [std::sync::Arc<HeapHeldBucket>; HEAP_HELD_BUCKETS],
+    pub(crate) non_owned: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    pub(crate) has_uploaded: bool,
+    pub(crate) total_owned: usize,
+}
+
+impl HeapHeldSet {
+    /// Whether the set holds the copy at `key`.
+    #[inline]
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        self.buckets[heap_held_bucket(key)].keys.contains(&key)
+    }
+
+    /// Whether the two sets hold a copy in common.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return self.total_owned > 0;
+        }
+        if self.total_owned == 0 || other.total_owned == 0 {
+            return false;
+        }
+        for (a, b) in self.buckets.iter().zip(&other.buckets) {
+            if a.keys.is_empty() || b.keys.is_empty() {
+                continue;
+            }
+            if std::sync::Arc::ptr_eq(a, b) {
+                return true;
+            }
+            let (small, big) = if a.keys.len() <= b.keys.len() { (&a.keys, &b.keys) } else { (&b.keys, &a.keys) };
+            if small.iter().any(|k| big.contains(k)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The pointers of the copies the set holds.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.buckets.iter().flat_map(|b| b.keys.iter().copied())
+    }
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes, what made
@@ -5025,6 +5095,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// The view heap pass's shared sets of such copies the list holds
+    /// ([`HostList::refresh_heap_held`]).
+    heap_held: Vec<std::sync::Arc<HeapHeldSet>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5103,6 +5176,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            heap_held,
             held,
             refreshed,
             textures,
@@ -5130,6 +5204,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        heap_held.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5773,6 +5848,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// The view heap pass's shared sets of such copies ([`HeapHeldSet`]).
+    held_sets: Vec<std::sync::Arc<HeapHeldSet>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -5814,6 +5891,11 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                for set in &deferred.heap_held {
+                    if !t.held_sets.iter().any(|s| Arc::ptr_eq(s, set)) {
+                        t.held_sets.push(Arc::clone(set));
+                    }
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -5843,11 +5925,22 @@ impl Touch {
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_sets.iter().any(|s| s.contains(shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
+    }
+
+    /// Whether the submission names a copy of `set` other than by holding
+    /// it: reads, writes, steps, the compare or the fills.
+    fn names_other_of(&self, set: &HeapHeldSet) -> bool {
+        self.reads.keys().any(|k| set.contains(*k))
+            || self.writes.keys().any(|k| set.contains(*k))
+            || self.steps.keys().any(|k| set.contains(*k))
+            || self.card.iter().any(|k| set.contains(*k))
+            || self.fills.iter().any(|k| set.contains(*k))
     }
 }
 
@@ -5919,7 +6012,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a.held.iter().any(|k| b.names(*k))
+        || b.held.iter().any(|k| a.names(*k))
+        || a.held_sets.iter().any(|s| b.names_other_of(s))
+        || b.held_sets.iter().any(|s| a.names_other_of(s))
+        || a.held_sets.iter().any(|sa| b.held_sets.iter().any(|sb| sa.overlaps(sb)));
     s
 }
 
@@ -9554,7 +9651,14 @@ impl Host {
                 for (_, t) in &live {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            t.held
+                                .iter()
+                                .chain(t.reads.keys())
+                                .chain(t.writes.keys())
+                                .chain(t.steps.keys())
+                                .chain(t.card.iter())
+                                .copied()
+                                .chain(t.held_sets.iter().flat_map(|s| s.keys())),
                         ),
                         _ => named = None,
                     }
@@ -13047,6 +13151,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.heap_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13757,10 +13862,42 @@ impl HostList {
         first
     }
 
+    /// The view heap pass's work for the list, as [`crate::shadow::Shadow::refresh`]
+    /// of each of `set`'s copies over its span would do it, under one lock:
+    /// the copies whose card buffer is the layer's held by one shared `set`
+    /// (an uploaded copy's open write lock noted, as `owned_use` does), the
+    /// others refreshed, those not write-watched at most once in `frame`.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn refresh_heap_held(&self, set: &std::sync::Arc<HeapHeldSet>, frame: u64) {
+        let mut deferred = self.deferred();
+        if set.total_owned > 0 && !deferred.heap_held.iter().any(|s| std::sync::Arc::ptr_eq(s, set)) {
+            deferred.heap_held.push(std::sync::Arc::clone(set));
+        }
+        if set.has_uploaded {
+            for object in set.buckets.iter().flat_map(|b| &b.uploaded) {
+                if object.lock_open() && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+                    deferred.open_uses.push(object.clone());
+                }
+            }
+        }
+        for (shadow, from, to) in set.non_owned.iter() {
+            if shadow.unwatched() && !shadow.heap_pass_first_in(frame) {
+                continue;
+            }
+            let asked = to - from;
+            let (address, len) = (*from as usize, shadow.clamp_len(*from, asked) as usize);
+            if deferred.refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len)) {
+                deferred.copies.push(Step::Refresh(shadow.clone(), address, len, Ask::sized(crate::askwhy::Who::HeapViews, asked)));
+            }
+        }
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let d = self.deferred();
+        d.copies_held.contains_key(&key) || d.heap_held.iter().any(|s| s.contains(key))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -13856,6 +13993,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.heap_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
