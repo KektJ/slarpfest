@@ -1412,7 +1412,52 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+// zlib streams with libdeflate (ported from larp frontier, after bandaid, GPL-3.0-or-later; libdeflate 1.27,
+// Eric Biggers, MIT): a request's stream is inflated whole into a buffer of known size, the case libdeflate's
+// whole-buffer decompressor is made for; in bandaid's traces zlib_rs's streaming inflate was 57 % of the storage
+// threads' processor time in a heavy scene. A test switch, `LARP_INFLATE=libdeflate` (off by default: zlib_rs, as
+// before) until an A/B makes it the default or removes it. A stream libdeflate refuses is tried again with
+// zlib_rs, so both answer alike: the stream must end within the buffer (it may be shorter).
+
+/// Whether `LARP_INFLATE`'s value asks for libdeflate.
+fn libdeflate_wanted(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some(v) if ["libdeflate", "1", "on"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// `LARP_INFLATE` asks for libdeflate; read once.
+fn use_libdeflate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = libdeflate_wanted(std::env::var("LARP_INFLATE").ok().as_deref());
+        tracing::info!(with = if on { "libdeflate 1.27" } else { "zlib_rs" }, "dstorage: zlib streams inflated (LARP_INFLATE)");
+        on
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if use_libdeflate()
+        && let Some(n) = inflate_libdeflate(source, out)
+    {
+        return Ok(n);
+    }
+    inflate_zlib(source, out)
+}
+
+/// libdeflate's inflate of `source` into `out` (one decompressor per thread): the bytes written, or `None` where it
+/// refused the stream (or could not make a decompressor).
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<usize> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        if d.is_none() {
+            *d = larp_deflate::Decompressor::new();
+        }
+        d.as_mut().and_then(|d| d.zlib(source, out).ok())
+    })
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2257,5 +2302,66 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+        let (stream, code) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        stream.to_vec()
+    }
+
+    /// `LARP_INFLATE` asks for libdeflate only by name (or 1 / on); unset, empty or anything else keeps zlib_rs.
+    #[test]
+    fn libdeflate_is_off_unless_asked_for() {
+        for v in [None, Some(""), Some("zlib"), Some("0"), Some("off"), Some("x")] {
+            assert!(!libdeflate_wanted(v), "{v:?}");
+        }
+        for v in [Some("libdeflate"), Some(" LibDeflate "), Some("1"), Some("on")] {
+            assert!(libdeflate_wanted(v), "{v:?}");
+        }
+    }
+
+    /// libdeflate answers as zlib_rs does: the same bytes for a stream into a buffer of its size or a larger one,
+    /// and a refusal of a buffer too small or a damaged stream (which then goes to zlib_rs, which refuses too).
+    /// Past the stream's end in a larger buffer they differ: zlib_rs's chunked copies leave bytes there (24 of 64
+    /// here), libdeflate leaves the room as it was. Nothing reads that room (the title's chunks fill theirs).
+    #[test]
+    fn libdeflate_inflates_as_zlib_rs_does() {
+        let mut noise = 0x1234_5678u32;
+        let mixed: Vec<u8> = (0..300_000u32)
+            .map(|i| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if i % 7 < 4 { (i % 251) as u8 } else { (noise >> 24) as u8 }
+            })
+            .collect();
+        for data in [Vec::new(), b"larp".to_vec(), vec![0u8; 1 << 20], mixed] {
+            let stream = zlib(&data);
+            for room in [data.len(), data.len() + 64] {
+                let (mut a, mut b) = (vec![0xA5u8; room], vec![0xA5u8; room]);
+                let lib = inflate_libdeflate(&stream, &mut a);
+                assert_eq!(lib, inflate_zlib(&stream, &mut b).ok(), "{} bytes into {room}", data.len());
+                assert_eq!(lib, Some(data.len()));
+                assert_eq!(a[..data.len()], data[..]);
+                assert_eq!(a[..data.len()], b[..data.len()]);
+                assert!(a[data.len()..].iter().all(|&x| x == 0xA5), "libdeflate wrote past the stream's end");
+            }
+            if !data.is_empty() {
+                let mut short = vec![0u8; data.len() - 1];
+                assert_eq!(inflate_libdeflate(&stream, &mut short), None);
+                assert!(inflate_zlib(&stream, &mut short).is_err());
+            }
+            let mut damaged = stream.clone();
+            let last = damaged.len() - 1;
+            damaged[last] ^= 0xFF;
+            let mut out = vec![0u8; data.len()];
+            assert_eq!(inflate_libdeflate(&damaged, &mut out), None);
+            assert!(inflate_zlib(&damaged, &mut out).is_err());
+        }
     }
 }
