@@ -1082,6 +1082,11 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // Make the host texture here, off the submitting thread: made on
+            // `Host::submit` (`mips_send`) it cost 3-8 ms single-submit spikes.
+            if d.upload.is_some() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1974,6 +1979,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            // Make the host texture here, off the submitting thread: made on
+            // `Host::submit` (`mips_send`) it cost 3-8 ms single-submit spikes.
+            if d.upload.is_some() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
