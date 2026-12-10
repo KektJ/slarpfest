@@ -105,6 +105,11 @@ pub mod object;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
+// The Atlas Package's place service and Mid-Layer (`docs/atlas.md`).
+pub mod place;
+mod texatlas;
+mod texlinks;
+mod texplaces;
 mod postfx;
 mod primitive;
 pub mod query;

@@ -1,6 +1,14 @@
 //! Script natives for co-op, called from a per-frame tick on a script
 //! thread (opt-in: `LARP_COOP=1`; unset, nothing is placed or called).
 //!
+//! The same tick reads the player's position and whether they are in a
+//! vehicle for the Atlas (`LARP_CHUNKS=1`, `LARP_MIDLAYER_BUDGET=1`,
+//! `LARP_TEX_LINKS=1`, `LARP_TEX_ATLAS=1`: `larp_gpu::place::wanted`) and
+//! hands it to `larp_gpu::place::set_player`; then it calls only
+//! `PLAYER_PED_ID`, `DOES_ENTITY_EXIST`, `GET_ENTITY_COORDS`,
+//! `GET_VEHICLE_PED_IS_USING` and `GET_FRAME_COUNT`, which change nothing,
+//! and co-op itself stays off unless `LARP_COOP=1`.
+//!
 //! Build 1.0.2.1 only (`RETAIL_BUILD`, PE stamp 1794606036). What this
 //! relies on, all read from that build's code:
 //!
@@ -121,26 +129,37 @@ fn handler_matches(code: &[u8], id: u64) -> bool {
 
 /// Title base, once everything checked out.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether co-op is on (`LARP_COOP=1`); off, the tick only reads the
+/// player's place for the Atlas.
+static COOP_ON: AtomicBool = AtomicBool::new(false);
 static ORIG_TICK: AtomicUsize = AtomicUsize::new(0);
 /// The thread that ticks (0 until the first script update).
 static TICK_THREAD: AtomicU32 = AtomicU32::new(0);
 static IN_TICK: AtomicBool = AtomicBool::new(false);
 
 /// Checks the build and every handler, then detours the script manager
-/// update. Call before the title runs; does nothing unless `LARP_COOP=1`.
+/// update. Call before the title runs; does nothing unless `LARP_COOP=1` or
+/// a part of the Atlas wants the player's place (`larp_gpu::place::wanted`).
 pub fn install(blake3_hex: &str, base: usize) {
-    if std::env::var("LARP_COOP").ok().as_deref() != Some("1") {
+    let coop = std::env::var("LARP_COOP").ok().as_deref() == Some("1");
+    let place = larp_gpu::place::wanted();
+    if !coop && !place {
         return;
     }
     if blake3_hex != RETAIL_BUILD {
-        tracing::warn!("coop: natives are mapped for build 1.0.2.1 only; co-op stays off");
+        tracing::warn!("coop: natives are mapped for build 1.0.2.1 only; co-op and the Atlas's player position stay off");
         return;
     }
     for n in ALL {
         // SAFETY: the mapped retail image (its hash); a read of its code.
         let code = unsafe { std::slice::from_raw_parts((base + n.rva) as *const u8, 0x100) };
         if !handler_matches(code, n.id) {
-            tracing::warn!("coop: {} at title+{:#x} is not the handler expected (id {:#018x}); co-op stays off", n.name, n.rva, n.id);
+            tracing::warn!(
+                "coop: {} at title+{:#x} is not the handler expected (id {:#018x}); co-op and the Atlas's player position stay off",
+                n.name,
+                n.rva,
+                n.id
+            );
             return;
         }
     }
@@ -149,11 +168,19 @@ pub fn install(blake3_hex: &str, base: usize) {
     // title thread runs yet.
     match unsafe { larp_loader::detour(base + TICK_RVA, &TICK_ENTRY, &[], tick_hook as *const () as usize, &ORIG_TICK) } {
         Ok(()) => {
+            COOP_ON.store(coop, Ordering::Release);
             BASE.store(base, Ordering::Release);
-            crate::coop_engine::check(base);
-            tracing::info!("coop: script tick at title+{TICK_RVA:#x}, {} natives checked (F11: native test)", ALL.len());
+            if coop {
+                crate::coop_engine::check(base);
+                tracing::info!("coop: script tick at title+{TICK_RVA:#x}, {} natives checked (F11: native test)", ALL.len());
+            } else {
+                tracing::info!("script tick at title+{TICK_RVA:#x}: the player's position for the Atlas, {} natives checked", ALL.len());
+            }
+            if place {
+                larp_gpu::pipeline::place_start();
+            }
         }
-        Err(e) => tracing::warn!("coop: script tick at title+{TICK_RVA:#x} not hooked: {e}; co-op stays off"),
+        Err(e) => tracing::warn!("coop: script tick at title+{TICK_RVA:#x} not hooked: {e}; co-op and the Atlas's player position stay off"),
     }
 }
 
@@ -424,11 +451,18 @@ fn on_tick() {
 
     let ped = player_ped();
     if !exists(ped) {
+        larp_gpu::place::set_player(None);
         return;
     }
     let now = Instant::now();
     let pos = coords(ped);
     let vehicle = vehicle_using(ped);
+    let in_vehicle = exists(vehicle);
+    // The Atlas's place (`larp_gpu::place`): every frame, co-op or not.
+    larp_gpu::place::set_player(Some((pos, in_vehicle)));
+    if !COOP_ON.load(Ordering::Acquire) {
+        return;
+    }
     let snap = Snapshot {
         ped,
         pos,
@@ -437,7 +471,7 @@ fn on_tick() {
         speed: speed(ped),
         model: model(ped),
         vehicle,
-        vehicle_model: if exists(vehicle) { model(vehicle) } else { 0 },
+        vehicle_model: if in_vehicle { model(vehicle) } else { 0 },
     };
     s.last = Some((now, pos));
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);

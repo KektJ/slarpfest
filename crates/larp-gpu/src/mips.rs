@@ -614,6 +614,8 @@ fn levels_of(r: &Record) -> u32 {
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
+    crate::texlinks::handed(range);
+    crate::texplaces::seen(range.content, range.first);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
         let texinfo = range.texinfo;
@@ -687,15 +689,23 @@ fn free(m: &mut Mips, handle: u64) {
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
-    with_mips(|m| {
+    let grown = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
+        let content = r.range.content;
         open_change(&mut m.store, r, first, (first, before.max(first)));
+        (first < before).then_some(content)
     });
+    // A growth to a fine level: the object came near; learned by the
+    // mid-layer budget off the handles' lock (`crate::texplaces::seen`).
+    if let Some(content) = grown {
+        crate::texplaces::seen(content, first);
+    }
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1607,7 +1617,17 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// The mid-layer's drop order (`crate::texplaces`, made on the place
+    /// thread), the next to go last, with each one's `since` then, its class
+    /// and its distance.
+    order: Vec<(Name, u64, u8, f32)>,
+    /// (tick, frame) once a frame, for the kept textures' age in frames
+    /// (`crate::texplaces`), the last [`TICK_SAMPLES`].
+    ticks: VecDeque<(u64, u64)>,
 }
+
+/// Frames of (tick, frame) samples kept ([`Store::ticks`]).
+const TICK_SAMPLES: usize = 2048;
 
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
@@ -1616,6 +1636,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::texplaces::asked_again((name.path, name.index, name.first));
             return None;
         };
         if s.key != *key {
@@ -1697,6 +1718,12 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
+        if crate::texplaces::on() {
+            self.ticks.push_back((self.tick, frame));
+            if self.ticks.len() > TICK_SAMPLES {
+                self.ticks.pop_front();
+            }
+        }
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
@@ -1709,6 +1736,9 @@ impl Store {
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
+        if crate::texplaces::on() && kept_cap().is_none() {
+            self.limit = midlayer_kept_limit(self.limit, &f, self.kept_bytes);
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1718,24 +1748,54 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_next(frame) else { break };
             free += bytes;
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        CAP_NOW.store(self.limit, Relaxed);
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_next(frame).is_none() {
                 break;
             }
         }
+        KEPT_BYTES_NOW.store(self.kept_bytes, Relaxed);
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The next kept texture leaves the store: by the mid-layer's order
+    /// with `LARP_MIDLAYER_BUDGET=1` (`crate::texplaces`), else the least
+    /// recently kept. Its bytes, none with nothing kept.
+    fn drop_next(&mut self, frame: u64) -> Option<u64> {
+        if !crate::texplaces::on() {
+            let (_, name) = self.kept.pop_first()?;
+            return self.drop_name(name, frame, crate::texplaces::AGE, f32::NAN);
+        }
+        // The newest order the place thread made (off this lock).
+        if let Some(order) = crate::texplaces::take_order() {
+            self.order = order
+                .into_iter()
+                .map(|((path, index, first), since, class, d)| (Name { path, index, first }, since, class, d))
+                .collect();
+        }
+        // Entries no longer kept (found again, replaced) are passed over.
+        while let Some((name, since, class, d)) = self.order.pop() {
+            if self.kept.get(&since) == Some(&name) {
+                self.kept.remove(&since);
+                return self.drop_name(name, frame, class, d);
+            }
+        }
+        // Ran out (or none yet): by age until the next order.
+        crate::texplaces::want_order();
         let (_, name) = self.kept.pop_first()?;
+        self.drop_name(name, frame, crate::texplaces::AGE, f32::NAN)
+    }
+
+    /// `name`, taken off the kept side already, leaves the store (counted,
+    /// in `class` at `d` m from the player for `crate::texplaces`): its bytes.
+    fn drop_name(&mut self, name: Name, frame: u64, class: u8, d: f32) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        crate::texplaces::dropped((name.path, name.index, name.first), class, s.bytes, d);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -1744,6 +1804,48 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The mid-layer's headroom-aware kept limit (Atlas Package C37), with
+/// `LARP_MIDLAYER_BUDGET=1` and no `LARP_KEPT_MIPS_MB`: the kept textures may
+/// grow into the card's unused budget, from [`kept_limit`]'s ceiling
+/// (`floor`) up to `(target / 12).clamp(256 MiB, 1 GiB)`, keeping a margin of
+/// `target / 32` besides the system's reserve; back to `floor` as soon as the
+/// card's memory tightens.
+fn midlayer_kept_limit(floor: u64, f: &crate::cardmem::Figures, kept_bytes: u64) -> u64 {
+    let target = f.target();
+    let margin = target / 32;
+    let non_kept = f.used.saturating_add(f.reserve()).saturating_sub(kept_bytes);
+    let room = target.saturating_sub(non_kept.saturating_add(margin));
+    let ceiling = (target / 12).clamp(256 << 20, 1 << 30).max(floor);
+    room.clamp(floor, ceiling)
+}
+
+/// The limit the last trim went by and the kept bytes after it: whether
+/// the mid-layer's order is worth making ([`kept_near_cap`]).
+static CAP_NOW: AtomicU64 = AtomicU64::new(u64::MAX);
+static KEPT_BYTES_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the kept textures fill 75 % or more of their limit, so the
+/// mid-layer's order (`crate::texplaces::tick`) is made only when a drop is
+/// near.
+pub(crate) fn kept_near_cap() -> bool {
+    let cap = CAP_NOW.load(Relaxed);
+    if cap == u64::MAX {
+        return true;
+    }
+    KEPT_BYTES_NOW.load(Relaxed) >= cap.saturating_mul(3) / 4
+}
+
+/// A copy of the kept side for the mid-layer's order
+/// (`crate::texplaces::tick`, on the place thread): (path, index, first) and
+/// `since` of each kept texture, the (tick, frame) samples, and the frame now.
+pub(crate) fn kept_snapshot() -> (Vec<((u32, u32, u32), u64)>, Vec<(u64, u64)>, u64) {
+    with_mips(|m| {
+        let kept = m.store.kept.iter().map(|(&since, n)| ((n.path, n.index, n.first), since)).collect();
+        let ticks = m.store.ticks.iter().copied().collect();
+        (kept, ticks, crate::frame::current())
+    })
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -1776,7 +1878,29 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, midlayer_kept_limit, parse_kept_cap};
+
+    #[test]
+    fn the_midlayer_limit_grows_into_headroom_and_shrinks_under_pressure() {
+        const MB: u64 = 1 << 20;
+        let figures = |budget: u64, used: u64| crate::cardmem::Figures { budget, system: budget, used };
+        // A 12 GB card with room: past the 24th, at most a 12th of the target.
+        let roomy12 = figures(11_200 * MB, 9_000 * MB);
+        let floor12 = kept_limit(Some(roomy12.target()), None);
+        let cap = midlayer_kept_limit(floor12, &roomy12, 400 * MB);
+        assert!(cap > floor12 && cap <= roomy12.target() / 12, "12 GB: {} MB", cap / MB);
+        // An 8 GB card grows in proportion, never past its 12th.
+        let roomy8 = figures(7_200 * MB, 5_400 * MB);
+        let floor8 = kept_limit(Some(roomy8.target()), None);
+        let cap8 = midlayer_kept_limit(floor8, &roomy8, 200 * MB);
+        assert!(cap8 > floor8 && cap8 <= (roomy8.target() / 12).max(256 * MB), "8 GB: {} MB", cap8 / MB);
+        // A 24 GB card stops at 1 GiB.
+        let roomy24 = figures(22_000 * MB, 12_000 * MB);
+        assert_eq!(midlayer_kept_limit(kept_limit(Some(roomy24.target()), None), &roomy24, 400 * MB), 1024 * MB);
+        // Tight: back to the floor.
+        let tight = figures(11_200 * MB, 10_900 * MB);
+        assert_eq!(midlayer_kept_limit(floor12, &tight, 400 * MB), floor12);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
