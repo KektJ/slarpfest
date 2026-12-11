@@ -12,7 +12,7 @@ param(
     [string]$AgilityVersion = '1.620.2',
     [string]$SdlVersion = '3.4.22',
     [string]$StreamlineVersion = '2.14.16',
-    [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'slarpfest\cache' }) 'downloads'),
+    [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'cache' }) 'downloads'),
     [switch]$Force,
     [switch]$NoFsr,
     [switch]$Dlss,

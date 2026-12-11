@@ -118,15 +118,17 @@ Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove
 $appRoot = Join-Path $env:LOCALAPPDATA 'slarpfest'
 $localCache = Join-Path $here 'cache'
 $localData  = Join-Path $here 'data'
-if ($opt['cache_dir'] -in @('portable', 'local')) {
-    $env:LARP_CACHE_DIR = $localCache
-} elseif ($opt['cache_dir'] -and $opt['cache_dir'] -ne 'default') {
-    $env:LARP_CACHE_DIR = $opt['cache_dir']
-} elseif (Test-Path -LiteralPath $localCache -PathType Container) {
-    $env:LARP_CACHE_DIR = $localCache
-} else {
+# The cache always lives beside the game files (.\cache), unless options.ini names a folder,
+# or cache_dir = appdata for the old %LOCALAPPDATA%\slarpfest\cache.
+if ($opt['cache_dir'] -eq 'appdata') {
     $env:LARP_CACHE_DIR = Join-Path $appRoot 'cache'
+} elseif ($opt['cache_dir'] -and $opt['cache_dir'] -notin @('default', 'portable', 'local')) {
+    $env:LARP_CACHE_DIR = $opt['cache_dir']
+} else {
+    $env:LARP_CACHE_DIR = $localCache
 }
+$oldAppCache = Join-Path $appRoot 'cache'
+$movedCacheNote = ($env:LARP_CACHE_DIR -eq $localCache) -and -not (Test-Path -LiteralPath $localCache) -and (Test-Path -LiteralPath (Join-Path $oldAppCache 'pipelines'))
 if ($opt['data_dir'] -in @('portable', 'local')) {
     $env:LARP_DATA_DIR = $localData
 } elseif ($opt['data_dir'] -and $opt['data_dir'] -ne 'default') {
@@ -212,7 +214,7 @@ if ($opt['interp_high_half'] -eq 'on') { $env:LARP_INTERP_HIGH_HALF = '1' }
 if ($opt['trainer'] -eq 'on') { $env:LARP_TRAINER = '1' }
 $env:LARP_STALL_S = '5'
 
-$logs = Join-Path $appRoot 'logs'
+$logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs "$LogName.log"
 # A test run's log is kept, not overwritten: the one before goes to <name>.prev.log.
@@ -250,6 +252,12 @@ Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
 Write-Host "  shaders:    $($env:LARP_SHADER_REPLACE)$(if ($GpuBound) { ' (DLAA, no frame generation)' })$(if ($CpuBound) { ' (DLSS ultra performance, no frame generation)' })$(if ($Profile) { ', card times on' })"
 Write-Host "  log:        $log"
+if ($movedCacheNote) {
+    Write-Host ''
+    Write-Host "  NOTE: the cache now lives in this folder, so this start compiles shaders again." -ForegroundColor Yellow
+    Write-Host "  An older cache is at $oldAppCache. To reuse it, close the game and move its contents" -ForegroundColor Yellow
+    Write-Host "  into $localCache, or set cache_dir = appdata in options.ini." -ForegroundColor Yellow
+}
 if ($nvHeapDefault) {
     Write-Host ''
     Write-Host '  WARNING: NVIDIA shader heap is still at the default 512 MiB!' -ForegroundColor Yellow
