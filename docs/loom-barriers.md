@@ -30,13 +30,25 @@ needs watching, not only its log.
   (`HostList::list_own_work`), even inside a dispatch.
 - slarpfest's widened wait before buffer copies (`Wait::CopyBefore`, all
   work) stays: Loom's `LARP_SCOPED_COPY_BARRIER` is not ported.
-- Differences from Loom: the compute-to-graphics wait always covers every
-  access (Loom's records nothing when the narrowed entries' accesses were
-  all "common"); Loom's per-list work tracking (`drains.rs`) is replaced by
-  one chain level on the list.
+- Calls that only set state the next draw takes (targets, viewports,
+  scissors, blend factor, stencil reference, vertex buffers) and markers
+  or events keep the barriers held back, so calls around them can merge.
+- Differences from Loom:
+  - A compute chain starts only from one barrier entry that waits for all
+    work (level 2) or all shading (level 1) on both sides and makes every
+    write before it available (access before "common"), in a call that
+    moves no texture out of compute's layouts; the title's full wait starts
+    one too. Loom starts one from the stages or'ed over a call's entries,
+    whatever their accesses. In the first test that left a lingering,
+    ghost-like image on screen (2026-12-11): a pixel shader's writes from
+    before the chain were never flushed.
+  - The compute-to-graphics wait always covers every access (Loom's
+    records nothing when the narrowed entries' accesses were all "common").
+  - Loom's per-list work tracking (`drains.rs`) is replaced by one chain
+    level on the list.
 
 The log prints, at most every 30 s while any switch is on, a line
-`barriers (Loom) the last 30 s` with the calls merged, entries narrowed by
+`barriers (Loom) the last 30 s` with the calls merged, chains started, entries narrowed by
 a chain and before a dispatch, and the compute-to-graphics waits recorded.
 
 ## Not ported

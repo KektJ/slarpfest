@@ -47,9 +47,6 @@ const SYNC_SHADING: u32 = 0x8 | 0x10 | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING |
 const SYNC_HAS_COMPUTE: u32 = SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | 0x2000;
 /// Accesses a compute shader has: any (common), constant, unordered, shader read.
 const ACCESS_COMPUTE: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
-/// All work or all shading: a barrier naming one of them on both sides can
-/// start a compute chain.
-const BROAD: u32 = SYNC_ALL | SYNC_ALL_SHADING;
 
 const _: () = {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -100,23 +97,20 @@ static COALESCED: AtomicU64 = AtomicU64::new(0);
 static CHAIN_NARROWED: AtomicU64 = AtomicU64::new(0);
 static AFTER_NARROWED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_WAITS: AtomicU64 = AtomicU64::new(0);
+static CHAINS: AtomicU64 = AtomicU64::new(0);
 
-/// The counts since the last call, once every 30 s at most: a line for the log.
+/// The counts since the last line, once every 30 s at most: a line for the log.
 fn report() {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let now = std::time::Instant::now();
-    match *last {
-        Some(at) if now.duration_since(at).as_secs() < 30 => return,
-        None => {
-            *last = Some(now);
-            return;
-        }
-        _ => *last = Some(now),
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(30);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 30, Relaxed, Relaxed).is_err() {
+        return;
     }
-    drop(last);
     tracing::info!(
         calls_merged = COALESCED.swap(0, Relaxed),
+        chains_started = CHAINS.swap(0, Relaxed),
         chain_narrowed = CHAIN_NARROWED.swap(0, Relaxed),
         sync_after_narrowed = AFTER_NARROWED.swap(0, Relaxed),
         compute_to_graphics_waits = DEFERRED_WAITS.swap(0, Relaxed),
@@ -255,10 +249,8 @@ pub(super) fn title_call(list: &HostList, kept: &mut [Global], textures: &mut [T
     let chain = compute_chain();
     let chain_tex = compute_chain_tex();
     if chain || chain_tex {
-        // The call's own scopes, before any narrowing, for whether it starts a chain.
-        let before = kept.iter().fold(0, |a, g| a | g.sync[0]);
-        let after = kept.iter().fold(0, |a, g| a | g.sync[1]);
-        let broad = kept.iter().any(|g| g.sync[0] & BROAD != 0 && g.sync[1] & BROAD != 0);
+        // The level a chain this call starts would have, from its entries before any narrowing.
+        let starts_at = chain_start(kept);
         let all_compute_tex = textures.iter().all(|t| compute_layout(t.layout[0]));
         let level = list.chain.load(Relaxed);
         if level > 0 && (textures.is_empty() || (chain_tex && all_compute_tex)) {
@@ -272,20 +264,12 @@ pub(super) fn title_call(list: &HostList, kept: &mut [Global], textures: &mut [T
             // A texture leaving a layout compute does not use ends the chain.
             list.chain.store(0, Relaxed);
         }
-        let starts = if chain_tex {
-            broad
-        } else {
-            !kept.is_empty()
-                && textures.is_empty()
-                && kept.iter().all(|g| g.sync[0] & BROAD != 0 && g.sync[1] & BROAD != 0)
-        };
-        if starts {
-            if before & SYNC_ALL != 0 && after & SYNC_ALL != 0 {
-                list.chain.store(2, Relaxed);
-            } else if before & BROAD != 0 && after & BROAD != 0 {
-                list.chain.store(1, Relaxed);
-            }
+        // (A call that also moves a texture out of compute's layouts starts none.)
+        if starts_at > 0 && (textures.is_empty() || (chain_tex && all_compute_tex)) {
+            list.chain.store(starts_at, Relaxed);
+            CHAINS.fetch_add(1, Relaxed);
         }
+        report();
     }
     if no_twins && (coalesce() || sync_after_compute()) {
         let mut p = list.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,6 +281,18 @@ pub(super) fn title_call(list: &HostList, kept: &mut [Global], textures: &mut [T
     } else {
         flush(list);
         record(list.barrier_list(), kept, textures);
+    }
+}
+
+/// The title's wait for all earlier work (`super::sync_wait`): recorded in
+/// full after what is held back, and, with a compute chain on, starting one.
+pub(super) fn full_wait(list: &HostList) {
+    flush(list);
+    record(list.barrier_list(), &[super::FULL], &[]);
+    let on = compute_chain() || compute_chain_tex();
+    list.chain.store(if on { 2 } else { 0 }, Relaxed);
+    if on {
+        CHAINS.fetch_add(1, Relaxed);
     }
 }
 
@@ -357,6 +353,30 @@ fn flush_dispatch_slow(list: &HostList) {
         }
     }
     p.record_held(list);
+}
+
+/// The level of the compute chain title barrier entries `kept` start: 2
+/// when one entry waits for all work before it for all work after it, 1
+/// for all shading for all shading, 0 none. The entry must also make every
+/// write before it available (access before "common"): a chain's later
+/// barriers then wait for compute only, and flush only compute's writes.
+/// (Loom's starts a chain from the call's stages or'ed over its entries,
+/// whatever their accesses: a pixel shader's writes before the chain could
+/// then be left unflushed, which showed as a lingering image.)
+fn chain_start(kept: &[Global]) -> u8 {
+    kept.iter()
+        .filter(|g| g.access[0] == ACCESS_COMMON)
+        .map(|g| {
+            if g.sync[0] & SYNC_ALL != 0 && g.sync[1] & SYNC_ALL != 0 {
+                2
+            } else if sync_covers(g.sync[0], SYNC_ALL_SHADING) && sync_covers(g.sync[1], SYNC_ALL_SHADING) {
+                1
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Texture layouts a compute dispatch uses with no graphics-only writes.
@@ -504,6 +524,24 @@ mod tests {
         assert_eq!(gl[0].sync[1], SYNC_COMPUTE_SHADING);
         assert_eq!(gl[1].sync[1], SYNC_ALL_SHADING | SYNC_COPY);
         assert_eq!(gl[2].sync[1], SYNC_ALL);
+    }
+
+    #[test]
+    fn only_a_full_flush_starts_a_chain() {
+        // All work for all work, every write flushed: level 2.
+        assert_eq!(chain_start(&[super::super::FULL]), 2);
+        assert_eq!(chain_start(&[g(SYNC_ALL_SHADING, SYNC_ALL_SHADING, ACCESS_COMMON, ACCESS_COMMON)]), 1);
+        // Broad stages, but only unordered writes flushed: no chain.
+        assert_eq!(chain_start(&[g(SYNC_ALL, SYNC_ALL, ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS)]), 0);
+        // Stages that are broad only or'ed over two entries: no chain.
+        assert_eq!(
+            chain_start(&[
+                g(SYNC_ALL, SYNC_COMPUTE_SHADING, ACCESS_COMMON, ACCESS_COMMON),
+                g(SYNC_COMPUTE_SHADING, SYNC_ALL, ACCESS_COMMON, ACCESS_COMMON),
+            ]),
+            0
+        );
+        assert_eq!(chain_start(&[]), 0);
     }
 
     #[test]

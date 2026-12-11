@@ -13064,7 +13064,7 @@ impl HostList {
         const UNICODE: u32 = 0;
         // SAFETY: an open list; the marker is copied when recorded.
         unsafe {
-            self.list().SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+            self.list_state().SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
         self.notes
             .lock()
@@ -13093,7 +13093,7 @@ impl HostList {
         crate::pix::with_utf16_nul(&text, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list().SetMarker(
+                self.list_state().SetMarker(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -13110,7 +13110,7 @@ impl HostList {
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list().BeginEvent(
+                self.list_state().BeginEvent(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -13128,7 +13128,7 @@ impl HostList {
             .is_ok()
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
-            unsafe { self.list().EndEvent() };
+            unsafe { self.list_state().EndEvent() };
         }
     }
 
@@ -13231,7 +13231,9 @@ impl HostList {
         Dispatching(self)
     }
 
-    /// The list, for a call that records no work (a query of it): the
+    /// The list, for a call that records no work: a query of it, state the
+    /// next draw takes (targets, viewports, scissors, blend factor, stencil
+    /// reference, vertex buffers), or a marker or event. The
     /// barriers held back stay held, and the compute chain goes on.
     #[inline]
     pub(crate) fn list_state(&self) -> &ID3D12GraphicsCommandList {

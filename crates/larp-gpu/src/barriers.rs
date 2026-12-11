@@ -1137,9 +1137,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    flush(list);
-    list.chain.store(0, std::sync::atomic::Ordering::Relaxed);
-    record(list.barrier_list(), &[FULL], &[]);
+    loom::full_wait(list);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
