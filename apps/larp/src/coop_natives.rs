@@ -188,6 +188,12 @@ extern "system" fn tick_hook(group: u32) {
     // SAFETY: `ORIG_TICK` was stored before the detour could run.
     let orig: extern "system" fn(u32) = unsafe { std::mem::transmute(ORIG_TICK.load(Ordering::Acquire)) };
     orig(group);
+    // Once: that the detour is reached at all, and with which group (the
+    // Atlas's position depends on group 8 coming through).
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    if FIRST.swap(false, Ordering::Relaxed) {
+        tracing::info!(group, "script tick: first call");
+    }
     if group != SCRIPT_GROUP {
         return;
     }

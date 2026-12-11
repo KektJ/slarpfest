@@ -1915,6 +1915,51 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     true
 }
 
+/// The title's viewport records and its base, for the place service's
+/// camera ([`place_camera`]).
+static PLACE_VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize)> = std::sync::OnceLock::new();
+
+/// The camera's position in the world, from the record the drawing threads
+/// use (the second index): read from any thread, so not through a thread's
+/// flags as [`camera`] picks. The record is rewritten each frame; a torn
+/// read is a position off for one sample of the place thread's four a
+/// second, and a matrix that is not a rotation is no position.
+fn camera_position() -> Option<[f32; 3]> {
+    let (v, base) = PLACE_VIEWPORTS.get()?;
+    // SAFETY: the title's globals in its mapped image, the index bounded so
+    // that the record read is inside the table.
+    let m = unsafe {
+        let index = ((base + v.index[1]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        ((base + v.table + index as usize * v.record + v.camera) as *const [[f32; 4]; 4]).read_volatile()
+    };
+    let unit = |r: [f32; 4]| (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] - 1.0).abs() < 0.05;
+    if !(unit(m[0]) && unit(m[1]) && unit(m[2])) {
+        return None;
+    }
+    Some([m[3][0], m[3][1], m[3][2]])
+}
+
+/// Gives the Atlas's place service (`larp_gpu::place`) the camera's
+/// position, its fallback when the script tick gives none, and starts its
+/// thread; only when a part that works by place is on and this build's
+/// viewport records are known. Call before the title runs.
+pub fn place_camera(blake3_hex: &str, base: usize) {
+    if !larp_gpu::place::wanted() {
+        return;
+    }
+    let Some(viewports) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
+        tracing::warn!("place: this build's viewport records are not known; no camera position for the Atlas");
+        return;
+    };
+    let _ = PLACE_VIEWPORTS.set((viewports, base));
+    larp_gpu::place::set_camera_source(camera_position);
+    larp_gpu::pipeline::place_start();
+    tracing::info!("place: the camera's position is the Atlas's fallback for the player's");
+}
+
 /// The FidelityFX object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
