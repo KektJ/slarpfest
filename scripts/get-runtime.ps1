@@ -7,6 +7,7 @@
 #   fsr\amd_fidelityfx_*_dx12.dll                  — AMD FidelityFX SDK 2.4.0 (signed + SHA-256 pinned)
 #   dlss\nvngx_dlss{,d,g}.dll                      — NVIDIA DLSS SDK 310.9.16 (signed + SHA-256 pinned)
 #   streamline\sl.*.dll + nvngx_dlss{,g}.dll       — NVIDIA Streamline SDK 2.14.16 (signed by NVIDIA)
+#   atlas\*.txt, atlas\*.tsv                       — the Atlas Package's tables (ciips/ATLAS, GPL-3.0; SHA-256 pinned)
 param(
     [string]$Target = '',
     [string]$AgilityVersion = '1.620.2',
@@ -16,7 +17,8 @@ param(
     [switch]$Force,
     [switch]$NoFsr,
     [switch]$Dlss,
-    [switch]$NoStreamline
+    [switch]$NoStreamline,
+    [switch]$NoAtlas
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -197,6 +199,44 @@ if ($Dlss -and -not $NoStreamline) {
         }
     }
     Write-Host "Streamline $slDir (SDK $StreamlineVersion, signed by NVIDIA Corporation)"
+}
+
+# --- The Atlas Package's tables (Atlas and Mid-Layer) ------------------------
+# Plain-text tables from ciips/ATLAS (GPL-3.0-or-later), pinned to one commit and
+# SHA-256 checked. They go to bin\atlas; the launcher copies them into the
+# cache's pipelines folder, wherever options.ini puts the cache.
+if (-not $NoAtlas) {
+    $atlasCommit = '06a480ed20e5ad1d61f70ea5a2a3c84eef177006'
+    $atlasFiles = [ordered]@{
+        'atlas-cells.txt'       = 'F9B7CF84F25824E3BEA90348FA06624E362AFFCE8FA96D118490B6D050191B79'
+        'atlas-effects.txt'     = 'FBB7F92346C776EA20848EF867FCDBC5BBB86CD2E146DAB1BB032B15D142EE74'
+        'atlas-textures.txt'    = '6DAC281601ABC30A57DED0FF02B145F50D1832F2E5F9C8F5F7AA661F50BA19EA'
+        'chunk-general.txt'     = 'F2235DBC58366ED4962F981EF5742943008037DC87E14215240BB6FE489B876D'
+        'tex-general-pools.txt' = 'CDA0AEA6342384136EEFC9CCCBC226E795877094711599A864ED8489DAAA42AD'
+        'tex-places-v2.tsv'     = '01C1FDEA35AF5D48F771552DE4E8A537C78A3D8747353B29FB0A9FAD9682DA19'
+    }
+    $atlasDir = Join-Path $Target 'atlas'
+    New-Item -ItemType Directory -Force $atlasDir | Out-Null
+    try {
+        foreach ($name in $atlasFiles.Keys) {
+            $p = Join-Path $atlasDir $name
+            if (-not $Force -and (Test-Path $p) -and (Get-FileHash $p -Algorithm SHA256).Hash -eq $atlasFiles[$name]) {
+                Write-Host "present   $p"
+                continue
+            }
+            $cached = Get-Download "https://git.gtahub.st/ciips/ATLAS/raw/commit/$atlasCommit/tables/$name" "atlas-$($atlasCommit.Substring(0, 7))\$name"
+            if ((Get-FileHash $cached -Algorithm SHA256).Hash -ne $atlasFiles[$name]) {
+                Remove-Item -Force $cached
+                throw "$name SHA-256 differs from the pinned Atlas table"
+            }
+            Copy-Item -Force $cached $p
+        }
+        Write-Host "Atlas tables $atlasDir (ciips/ATLAS $($atlasCommit.Substring(0, 7)))"
+    } catch {
+        # The game runs without them: the Atlas and Mid-Layer then only learn as you play.
+        Write-Host "Atlas tables not installed: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host 'The game still runs; run setup-runtime.cmd again later to fetch them.' -ForegroundColor Yellow
+    }
 }
 
 Write-Host ''

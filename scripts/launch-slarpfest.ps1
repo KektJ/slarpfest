@@ -216,6 +216,24 @@ $env:LARP_STALL_S = '5'
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
+# The Atlas Package's tables (setup-runtime.cmd puts them in bin\atlas): the game
+# reads them from the cache's pipelines folder, so copy any that are missing there.
+# Never over one already there: chunk-general.txt and tex-places-v2.tsv grow with play.
+$atlasTables = Join-Path $bin 'atlas'
+$atlasState = 'not installed (run setup-runtime.cmd); Atlas and Mid-Layer learn as you play'
+if (Test-Path -LiteralPath $atlasTables) {
+    $pipelinesDir = Join-Path $env:LARP_CACHE_DIR 'pipelines'
+    New-Item -ItemType Directory -Force $pipelinesDir | Out-Null
+    $tables = @(Get-ChildItem -LiteralPath $atlasTables -File)
+    foreach ($t in $tables) {
+        $dst = Join-Path $pipelinesDir $t.Name
+        if (-not (Test-Path -LiteralPath $dst)) {
+            Copy-Item -LiteralPath $t.FullName -Destination $dst -Force
+        }
+    }
+    if ($tables.Count) { $atlasState = "$($tables.Count) tables" }
+}
+if ($env:LARP_CHUNKS -eq '0' -and $env:LARP_MIDLAYER_BUDGET -eq '0') { $atlasState = 'off (LARP_CHUNKS=0, LARP_MIDLAYER_BUDGET=0)' }
 $log = Join-Path $logs "$LogName.log"
 # A test run's log is kept, not overwritten: the one before goes to <name>.prev.log.
 if ($LogName -ne 'play' -and (Test-Path -LiteralPath $log)) {
@@ -251,6 +269,7 @@ Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
 Write-Host "  shaders:    $($env:LARP_SHADER_REPLACE)$(if ($GpuBound) { ' (DLAA, no frame generation)' })$(if ($CpuBound) { ' (DLSS ultra performance, no frame generation)' })$(if ($Profile) { ', card times on' })"
+Write-Host "  atlas:      $atlasState"
 Write-Host "  log:        $log"
 if ($movedCacheNote) {
     Write-Host ''

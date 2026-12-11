@@ -59,28 +59,25 @@ use crate::place::{CELL_XY, CELL_Z, Cell};
 
 const FILE: &str = "chunk-pipelines.txt";
 
-/// Whether the chunks are on (`LARP_CHUNKS=1`).
+/// Whether the chunks are on: by default; `LARP_CHUNKS=0` turns them off.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CHUNKS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| crate::place::default_on(std::env::var("LARP_CHUNKS").ok().as_deref()))
 }
 
-/// `LARP_CHUNKS_ATLAS=1` (with the chunks): the Atlas tables beside the
-/// library. `=only`: library-less, the learned cells are neither read, nor
-/// learned, nor written; the general set stays (not tied to a place).
+/// The Atlas tables with the chunks: by default library-less (`only`: the
+/// learned cells are neither read, nor learned, nor written; the general
+/// set stays, not tied to a place). `LARP_CHUNKS_ATLAS=1` adds the learned
+/// library; `=0` turns the Atlas off (the learned library alone).
 fn atlas_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        on() && std::env::var("LARP_CHUNKS_ATLAS").is_ok_and(|v| matches!(v.trim(), "1" | "only"))
-    })
+    *ON.get_or_init(|| on() && crate::place::atlas_mode(std::env::var("LARP_CHUNKS_ATLAS").ok().as_deref()).0)
 }
 
-/// `LARP_CHUNKS_ATLAS=only` ([`atlas_on`]).
+/// Library-less Atlas ([`atlas_on`]): the default, or `LARP_CHUNKS_ATLAS=only`.
 fn atlas_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        atlas_on() && std::env::var("LARP_CHUNKS_ATLAS").is_ok_and(|v| v.trim() == "only")
-    })
+    *ON.get_or_init(|| atlas_on() && crate::place::atlas_mode(std::env::var("LARP_CHUNKS_ATLAS").ok().as_deref()).1)
 }
 
 const ATLAS_CELLS_FILE: &str = "atlas-cells.txt";

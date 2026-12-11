@@ -10,7 +10,17 @@
 
 ---
 
-## What's New in slarpfest v1.0.0 (over funk-larp v1.3.1)
+## What's New in slarpfest v1.1.0
+
+- **Atlas and Mid-Layer from the Atlas Package** (ciips/ATLAS, GPL-3.0), **on by default**:
+  - **Atlas** makes graphics pipelines for the area ahead of you before the game asks for them, from the package's map tables. In a same-route test (RTX 4070 Ti, Series S 1440p) it removed a **6.2 s freeze** when a new pipeline was needed on the game thread: pipeline waits in play went from 54 (7.1 s) to 17 (0.27 s), the worst 10% of moments from 7.4 to 25.5 fps, and 90% of first uses were ready ahead.
+  - **Mid-Layer** drops kept textures by distance from you instead of by age, and may keep more in spare card memory: about a quarter as many textures dropped and a sixth as many asked for again.
+  - The player's position comes from the game's camera. `setup-runtime.cmd` fetches the tables (about 14 MB, SHA-256 pinned) into `bin\atlas\`, and the launcher copies them into the cache. Turn them off with `LARP_CHUNKS=0` and `LARP_MIDLAYER_BUDGET=0` (`docs/atlas.md`).
+- **Cache and logs stay in the slarpfest folder** (`cache\`, `logs\`) instead of `%LOCALAPPDATA%\slarpfest`; `cache_dir = appdata` in `options.ini` keeps the old place.
+
+**Cache: PARTIAL** coming from slarpfest v1.0.0 — no shader changes, but the cache's default folder moved: move `%LOCALAPPDATA%\slarpfest\cache` into `cache\` beside the launchers to skip recompiling (the launcher says so on first start).
+
+## What Was New in slarpfest v1.0.0 (over funk-larp v1.3.1)
 
 - **Faster replacement shaders from Dagorhir** (five, kept after an A/B; together about **3.5–4 ms a frame less GPU time** at DLAA 3440×1440):
   - `6d7fe7745ab9c6d8` ray-traced V-buffer ray binning: about 2.3 ms → under 0.35 ms (no `precise`, wave-uniform table loads, merged loads, debug counters compiled out, procedural primitives skipped).
@@ -70,11 +80,13 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
 
 ## Quick Start (Release ZIP)
 
-1. **Unzip** `slarpfest-v1.0.0-win64.zip` into its own folder (e.g. `C:\Games\slarpfest\`).
+1. **Unzip** `slarpfest-v1.1.0-win64.zip` into its own folder (e.g. `C:\Games\slarpfest\`).
    - *Coming from funk-larp:* copy your saves (`%APPDATA%\funk-larp\data\7952987A\`, or your funk folder's `data\7952987A\`) into `%APPDATA%\slarpfest\data\7952987A\` (or a `data\` folder beside the launchers, which slarpfest then uses). Your `game-dir.txt` can be copied over too.
-   - *Upgrading from `v1.0.0` / `v1.1.0` / `v1.2.x`:* **replace your entire `bin\` folder (including `bin\shader-replace\`) and update `options.ini`** so `pipeline_wait_ms = 0`, `pipeline_drop_ms = 0`, `rt_fast_build = off`, and `memory_waterfall = off`. Your saves & shader cache carry over automatically!
+   - *Upgrading from slarpfest `v1.0.0`:* unzip `slarpfest-v1.1.0-win64-UPDATE.zip` over your folder (it replaces `bin\`), then run **`setup-runtime.cmd`** once to fetch the Atlas tables. Your saves carry over; move `%LOCALAPPDATA%\slarpfest\cache` into `cache\` beside the launchers to keep your shader cache.
+   - *Upgrading from funk-larp `v1.0.0` / `v1.1.0` / `v1.2.x`:* **replace your entire `bin\` folder (including `bin\shader-replace\`) and update `options.ini`** so `pipeline_wait_ms = 0`, `pipeline_drop_ms = 0`, `rt_fast_build = off`, and `memory_waterfall = off`. Your saves & shader cache carry over automatically!
 2. **Download official runtime DLLs & apply NVIDIA crash fix:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub, and offers to raise NVIDIA's shader heap from 512 MiB to 2048/1024 MiB so you don't hit `exit -2005270523` / `0x887A0005` crashes after the loading screen).
    - *NVIDIA `0x887A0005` (`-2005270523`) crash fix:* if you skipped the prompt during setup or upgraded from an older version, double-click **`fix-nvidia-crash.cmd`** once (sets `bin\larp.exe nv-profile --mb 2048`, or `1024` on 8–10 GB cards). You can also check/change it live in **F10**.
+   - *Atlas tables:* `setup-runtime.cmd` also fetches the Atlas Package's map tables (about 14 MB, SHA-256 pinned) into `bin\atlas\`; without them the game runs, and Atlas and Mid-Layer only learn as you play.
    - *Streamline (RTX 40/50 multi-frame generation):* `setup-runtime.cmd` also fetches NVIDIA's signed Streamline SDK into `bin\streamline\`; with `fg_backend = streamline` it is used, otherwise slarpfest uses the built-in NGX DLSS Frame Generation.
 3. **Launch:** double-click **`play-1440p.cmd`** (or **`play-1080p.cmd`** / **`play-4k.cmd`** / **`play-ultrawide.cmd`** for 3440×1440, or **`play-series-s.cmd`** on 8–12 GB GPUs). On first launch it will ask for the path to your game folder (`game_scarlett_master.exe`) and save it in `game-dir.txt`.
    - **Cache and logs** stay in this folder: `cache\` (shaders and pipelines, several GB, so unzip to a drive with room) and `logs\` (`play.log`; send it with a bug report). Coming from an earlier slarpfest whose cache was in `%LOCALAPPDATA%\slarpfest\cache`, move that folder's contents into `cache\` to skip the recompile, or set `cache_dir = appdata` in `options.ini`.

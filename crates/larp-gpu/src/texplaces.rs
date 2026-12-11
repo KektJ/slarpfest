@@ -48,14 +48,15 @@ const REORDER_S: u64 = 3;
 /// Dropped names remembered for [`asked_again`].
 const MOST_DROPPED: usize = 200_000;
 
-/// Whether `LARP_MIDLAYER_BUDGET=1` asks for the mid-layer budget.
+/// Whether the mid-layer budget is on: by default; `LARP_MIDLAYER_BUDGET=0`
+/// turns it off.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_MIDLAYER_BUDGET").is_ok_and(|v| v.trim() == "1");
+        let on = crate::place::default_on(std::env::var("LARP_MIDLAYER_BUDGET").ok().as_deref());
         if on {
             tracing::info!(
-                "mid-layer budget (LARP_MIDLAYER_BUDGET=1): kept textures leave by place (far first, near last, range x 2^first), learned in {FILE}"
+                "mid-layer budget (on by default; LARP_MIDLAYER_BUDGET=0 turns it off): kept textures leave by place (far first, near last, range x 2^first), learned in {FILE}"
             );
         }
         on

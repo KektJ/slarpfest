@@ -1,4 +1,4 @@
-# Atlas and Mid-Layer (beta, off by default)
+# Atlas and Mid-Layer (on by default)
 
 Two parts of the **Atlas Package** (`ciips/ATLAS` v2.1, GPL-3.0-or-later), ported to slarpfest:
 
@@ -7,31 +7,41 @@ Two parts of the **Atlas Package** (`ciips/ATLAS` v2.1, GPL-3.0-or-later), porte
 - **Mid-Layer**: when the kept mip textures must shrink, drops them by distance from the player
   (far first, near last) instead of oldest first, and lets them use more of the card's unused memory.
 
-Everything is off unless you turn it on. With every switch below unset, slarpfest behaves as before.
+Both are on by default since slarpfest v1.1.0. `LARP_CHUNKS=0` and `LARP_MIDLAYER_BUDGET=0` turn
+them off, which gives slarpfest's behaviour before them.
 
-> **Status: untested in game.** The port compiles and its unit tests compile. It hasn't been
-> run with the game yet. Try it on a copy of your cache folder and compare against a run without it.
+The player's position comes from the game's camera (the viewport records frame generation reads),
+with the vehicle flag guessed from its speed: in a vehicle from 10 m/s, on foot again below 4 m/s.
+The co-op script tick would be used first, but in game it is never called.
+
+> **Measured** (one ~90 s run each, same save and route, Series S 2560x1440, RTX 4070 Ti, warm
+> cache): pipeline waits in play went from 54 (7.1 s, one of 6.2 s) to 17 (0.27 s, worst 59 ms);
+> the worst 10% of moments from 7.4 to 25.5 fps; 90% of first uses were ready ahead. Textures
+> dropped: 72,495 to 16,864; asked for again: 42,340 to 6,917. Average fps was about the same.
 
 ## Switches
 
 | Variable | Values | What it does |
 |---|---|---|
-| `LARP_CHUNKS` | `1` | Turns on the chunk loader (needed for the Atlas). |
-| `LARP_CHUNKS_ATLAS` | `1`, `only` | `1`: the Atlas tables plus what play learns (`chunk-pipelines.txt`). `only`: the Atlas tables alone (what the Atlas Package measured). |
+| `LARP_CHUNKS` | `0` | On by default; `0` turns off the chunk loader (and with it the Atlas). |
+| `LARP_CHUNKS_ATLAS` | `only`, `1`, `0` | `only` (default): the Atlas tables alone (what the Atlas Package measured). `1`: the tables plus what play learns (`chunk-pipelines.txt`). `0`: no tables. |
 | `LARP_CHUNKS_MAX` | number | The most pipelines handed over in one run (default 8000). |
 | `LARP_CHUNKS_LEAD` | `0` | Turns off looking ahead of a moving vehicle. |
-| `LARP_MIDLAYER_BUDGET` | `1` | Turns on the Mid-Layer drop order and its larger cap. |
-| `LARP_TEX_ATLAS` | `0`, `1` | The map's texture places (`atlas-textures.txt`). On by default with `LARP_MIDLAYER_BUDGET=1`. |
+| `LARP_MIDLAYER_BUDGET` | `0` | On by default; `0` turns off the Mid-Layer drop order and its larger cap. |
+| `LARP_TEX_ATLAS` | `0`, `1` | The map's texture places (`atlas-textures.txt`). On with the Mid-Layer unless `0`. |
 | `LARP_TEX_LINKS` | `1` | Research only: lists every streamed texture in `tex-links.tsv`. |
 
-A typical setup is `LARP_CHUNKS=1`, `LARP_CHUNKS_ATLAS=only` and `LARP_MIDLAYER_BUDGET=1`.
+
 
 ## Files beside the pipeline cache
 
 All of these live in the pipeline cache folder (`<cache>\pipelines`, or `LARP_PIPELINE_CACHE_DIR`).
 
-The Atlas reads these. slarpfest doesn't ship them, because they're made from the game's files.
-Copy them from the Atlas Package's `tables/` folder:
+The Atlas reads these. slarpfest doesn't ship them, because they're made from the game's files:
+`setup-runtime.cmd` downloads them from the Atlas Package (`ciips/ATLAS` at `06a480e`, SHA-256
+checked) into `bin\atlas\`, and the launcher copies any that are missing into the cache's
+`pipelines` folder (never over one already there, since two of them grow with play). Without them
+the game runs; the Atlas then has nothing to make ahead, and the Mid-Layer learns places as you play.
 
 | File | Used by |
 |---|---|

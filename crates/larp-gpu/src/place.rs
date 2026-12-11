@@ -104,6 +104,22 @@ static CELL_XY_PACKED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The latest position the script tick read, and when ([`set_player`]).
 static LATEST: Mutex<Option<([f32; 3], bool, Instant)>> = Mutex::new(None);
 
+/// A switch that is on unless set to `0`, `off` or `false`.
+pub(crate) fn default_on(v: Option<&str>) -> bool {
+    !matches!(v.map(str::trim), Some("0" | "off" | "false"))
+}
+
+/// `LARP_CHUNKS_ATLAS`: whether the Atlas tables are used, and whether
+/// alone (without the learned library). Unset or `only`: alone; `1`: with
+/// the library; `0`, `off` or `false`: not used.
+pub(crate) fn atlas_mode(v: Option<&str>) -> (bool, bool) {
+    match v.map(str::trim) {
+        Some("0" | "off" | "false") => (false, false),
+        Some("1" | "on" | "true") => (true, false),
+        _ => (true, true),
+    }
+}
+
 /// Whether a part that works by place is on: the app then reads the
 /// player's position for it each frame ([`set_player`]) and starts the
 /// place thread (`crate::pipeline::chunks_start`).
@@ -350,6 +366,18 @@ mod tests {
         assert!(guess_car(&mut g, [1032.0, 0.0, 0.0], at(4.0)));
         // Standing: on foot again.
         assert!(!guess_car(&mut g, [1033.0, 0.0, 0.0], at(5.0)));
+    }
+
+    #[test]
+    fn switches_default_on() {
+        assert!(default_on(None));
+        assert!(default_on(Some("1")));
+        assert!(!default_on(Some(" 0 ")));
+        assert!(!default_on(Some("off")));
+        assert_eq!(atlas_mode(None), (true, true));
+        assert_eq!(atlas_mode(Some("only")), (true, true));
+        assert_eq!(atlas_mode(Some("1")), (true, false));
+        assert_eq!(atlas_mode(Some("0")), (false, false));
     }
 
     #[test]
