@@ -968,6 +968,163 @@ fn is_hot(key: &str) -> bool {
     hot_keys().contains(key)
 }
 
+// ---------------------------------------------------------------- the chunks' workers
+
+/// What [`ahead`] did with a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ahead {
+    /// Handed to the chunk workers (or there already).
+    Queued,
+    /// Made already: nothing to do.
+    Made,
+    /// No pipeline of the title has the key (not created in this run yet).
+    Unknown,
+}
+
+/// The pipelines the chunks handed over (`super::chunks`), near ring first,
+/// with the keys still wanted: one taken off ([`drop_ahead`]) is passed
+/// over when it comes up.
+struct ChunkQueue {
+    near: VecDeque<Arc<Pending>>,
+    far: VecDeque<Arc<Pending>>,
+    wanted: Option<HashSet<String>>,
+}
+
+impl ChunkQueue {
+    fn wanted(&mut self) -> &mut HashSet<String> {
+        self.wanted.get_or_insert_with(HashSet::new)
+    }
+}
+
+static CHUNK_QUEUE: Mutex<ChunkQueue> = Mutex::new(ChunkQueue { near: VecDeque::new(), far: VecDeque::new(), wanted: None });
+static CHUNK_AVAILABLE: Condvar = Condvar::new();
+static CHUNK_THREAD_HANDLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The chunk workers: two; only the first takes the far ring.
+const CHUNK_WORKERS: usize = 2;
+
+/// Hands the title's pipeline with `key` to the chunk workers, to be made
+/// from its blob and kept (`near`: ahead of the far ring's). Its making waits
+/// until it was warmed at the menu's hold (its blob on disk, released): one
+/// a draw has asked for since, or a worker has queued, is left to them.
+pub(super) fn ahead(key: &str, near: bool) -> Ahead {
+    let Some(p) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key).cloned()) else {
+        return Ahead::Unknown;
+    };
+    if p.made.get().is_some() {
+        return Ahead::Made;
+    }
+    let mut q = CHUNK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.wanted().insert(key.to_owned()) {
+        if near { q.near.push_back(p) } else { q.far.push_back(p) }
+        CHUNK_AVAILABLE.notify_all();
+    }
+    drop(q);
+    start_chunk_workers();
+    Ahead::Queued
+}
+
+/// Takes `key` off the chunk workers' queue if no worker took it yet:
+/// whether it did.
+pub(super) fn drop_ahead(key: &str) -> bool {
+    CHUNK_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).wanted().remove(key)
+}
+
+/// Whether the title is held at its menu ([`holding_input`]).
+pub(super) fn holding() -> bool {
+    HOLD.load(Ordering::Relaxed)
+}
+
+/// Whether the listed pipelines are all queued ([`listed`]).
+pub(super) fn listed_queued() -> bool {
+    LISTED_QUEUED.load(Ordering::Relaxed)
+}
+
+/// The next pipeline for chunk worker `worker`: the near ring's first; the
+/// far ring's only for the first worker, and only while no draw waits and
+/// the main queue is empty. None: nothing for it now.
+fn next_chunk(q: &mut ChunkQueue, worker: usize, idle: bool) -> Option<Arc<Pending>> {
+    loop {
+        let p = match q.near.pop_front() {
+            Some(p) => p,
+            None if worker == 0 && idle => q.far.pop_front()?,
+            None => return None,
+        };
+        if q.wanted().remove(p.key()) {
+            return Some(p);
+        }
+    }
+}
+
+/// Starts the chunk workers, once: below normal priority (raised with the
+/// pre-warm's while a draw waits, [`set_bg_workers_boost`]); they make
+/// nothing while the title is held, while a title thread waits for or makes
+/// a pipeline, or while the pre-warm's memory guard says no ([`bg_memory_ok`]).
+fn start_chunk_workers() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for worker in 0..CHUNK_WORKERS {
+            let mut builder = std::thread::Builder::new().name(format!("larp-chunks-make-{worker}"));
+            if let Some(stack) = worker_stack() {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder.spawn(move || {
+                crate::host::background_thread();
+                register_worker_thread(&CHUNK_THREAD_HANDLES);
+                // SAFETY: a plain priority call on our own thread.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::*;
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let mut paused = false;
+                loop {
+                    if HOLD.load(Ordering::Relaxed)
+                        || FG_WAITERS.load(Ordering::Acquire) > 0
+                        || IN_WAIT.load(Ordering::Relaxed) > 0
+                        || HERE_NOW.load(Ordering::Relaxed) > 0
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    match bg_memory_ok() {
+                        Err(reason) => {
+                            if !paused {
+                                paused = true;
+                                tracing::info!(worker, reason, "pipeline chunks: making ahead paused (memory headroom)");
+                            }
+                            std::thread::sleep(Duration::from_secs(1));
+                            continue;
+                        }
+                        Ok(()) if paused => {
+                            paused = false;
+                            tracing::info!(worker, "pipeline chunks: making ahead again");
+                        }
+                        Ok(()) => {}
+                    }
+                    let p = {
+                        let mut q = CHUNK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        let idle = WAITING.load(Ordering::Relaxed) == 0;
+                        match next_chunk(&mut q, worker, idle) {
+                            Some(p) => p,
+                            None => {
+                                let _ = CHUNK_AVAILABLE.wait_timeout(q, Duration::from_millis(250));
+                                continue;
+                            }
+                        }
+                    };
+                    // Made otherwise since, or not warmed (a worker or a draw
+                    // has it): nothing to do here.
+                    if claim_bg(&p) && p.make_bg().is_some() {
+                        super::chunks::made_ahead();
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, worker, "pipeline chunks: no worker");
+            }
+        }
+    });
+}
+
 /// Active foreground draw/dispatch pipeline waits. When > 0 (and menu hold is over),
 /// regular workers stop popping low-priority `queued` items and active `larp-prewarm-*`
 /// workers are transiently boosted to `THREAD_PRIORITY_NORMAL` so any worker holding
@@ -981,6 +1138,12 @@ static REVIVE_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_REVIVED: AtomicU64 = AtomicU64::new(0);
 
 fn register_bg_worker_thread() {
+    register_worker_thread(&BG_THREAD_HANDLES);
+}
+
+/// Keeps a real handle of the calling thread in `handles`, for
+/// [`set_bg_workers_boost`].
+fn register_worker_thread(handles: &Mutex<Vec<usize>>) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
     let mut dup = std::ptr::null_mut();
@@ -990,19 +1153,26 @@ fn register_bg_worker_thread() {
         DuplicateHandle(proc, GetCurrentThread(), proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
     };
     if ok != 0 && !dup.is_null() {
-        BG_THREAD_HANDLES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(dup as usize);
+        handles.lock().unwrap_or_else(|e| e.into_inner()).push(dup as usize);
     }
 }
 
 fn set_bg_workers_boost(boost: bool) {
-    use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
+    use windows_sys::Win32::System::Threading::{
+        SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+    };
     let prio = if boost { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_LOWEST };
     let handles = BG_THREAD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     for &h in handles.iter() {
         // SAFETY: duplicated thread handle owned for the life of the background pre-warm thread.
+        unsafe { SetThreadPriority(h as _, prio) };
+    }
+    // The chunk workers ([`ahead`]) rest a step above the pre-warm's: what
+    // they make is near the player.
+    let prio = if boost { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    let handles = CHUNK_THREAD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    for &h in handles.iter() {
+        // SAFETY: duplicated thread handle owned for the life of the chunk worker.
         unsafe { SetThreadPriority(h as _, prio) };
     }
 }
@@ -1111,6 +1281,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        // The chunks' account of first uses and their places (`LARP_CHUNKS`).
+        super::chunks::note(&p.key, p.made.get().is_some());
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);

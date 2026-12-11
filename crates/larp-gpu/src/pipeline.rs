@@ -961,11 +961,32 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod chunks;
 mod created;
 pub(crate) mod host;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
+
+/// The folder the pipeline blobs are kept in, where the Atlas's tables and
+/// the mid-layer's lists are read and written too.
+pub(crate) fn blobs_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
+/// Whether the pipeline chunks (`LARP_CHUNKS=1`) need the player's place
+/// (`crate::place::wanted`).
+pub(crate) fn chunks_wanted() -> bool {
+    chunks::on()
+}
+
+/// Starts the place thread of the Atlas (the pipeline chunks, the
+/// mid-layer's drop order) when one of its parts is on (`crate::place::wanted`):
+/// called by the app once it reads the player's position for it
+/// (`crate::place::set_player`). Does nothing the second time.
+pub fn place_start() {
+    chunks::start();
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
