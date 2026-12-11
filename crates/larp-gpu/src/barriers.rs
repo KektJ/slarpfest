@@ -88,6 +88,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod loom;
+pub(crate) use loom::{PendingBarriers, flush, flush_for_dispatch};
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -1015,7 +1018,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    flush(list);
+    list.chain.store(0, std::sync::atomic::Ordering::Relaxed);
+    record(list.barrier_list(), &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1091,7 +1096,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            loom::title_call(list, &mut read.kept, &mut read.textures, read.twins.is_empty());
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1132,7 +1137,9 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    flush(list);
+    list.chain.store(0, std::sync::atomic::Ordering::Relaxed);
+    record(list.barrier_list(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

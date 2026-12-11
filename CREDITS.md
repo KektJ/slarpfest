@@ -40,7 +40,7 @@ slarpfest and FUNK stand on the shoulders of an extraordinary open-source commun
 - **Kelvaroq** — host physical RAM floor (`LARP_HOST_RAM_FLOOR_MB`).
 - **aptenstudio** (`3782be1c2`), **hederbrian**, **smacket**, **eyyun**, **vanya890**, **ExzoTikStyle**, **P2xe1**, **Pavan Rikhi**, **sov87** — upstream fixes included in the `v1.2.3` base.
 
-- **Atlas Package** ([ciips/ATLAS](https://git.gtahub.st/ciips/ATLAS), v2.1, GPL-3.0-or-later) — the Atlas pipeline chunk loader and the Mid-Layer texture budget, ported (`docs/atlas.md`). Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later.
+- **Atlas Package** ([ciips/ATLAS](https://git.gtahub.st/ciips/ATLAS), v2.1, GPL-3.0-or-later) — the Atlas pipeline chunk loader and the Mid-Layer texture budget, ported (`docs/atlas.md`); Loom's barrier coalescing, compute chains and sync-after-compute, ported as test switches (`docs/loom-barriers.md`). Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later.
 
 ## FUNK Custom Engineering
 - Hybrid topology scheduler (`cores = hybrid` / auto-promotion under `cores = fast` for `<14` P-thread Intel hybrid CPUs like Core Ultra 7 265KF / 285K while preserving `BindFast` on 16-P-thread Intel i9 & dual-CCD Ryzen 9 X3D and `Free` on uniform CPUs).

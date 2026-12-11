@@ -165,6 +165,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_CHUNKS_MAX` | `<n>` | `8000` | The most pipelines `LARP_CHUNKS` hands over in one run. |
 | `LARP_CHUNKS_LEAD` | `0` | on | `0` stops `LARP_CHUNKS` and the Mid-Layer from looking ahead of a moving vehicle. |
 | `LARP_MIDLAYER_BUDGET` | `0` | on | Kept mip textures leave by distance from the player instead of by age, and may grow into unused card memory up to a twelfth of the target (at most 1 GiB) unless `LARP_KEPT_MIPS_MB` is set (`docs/atlas.md`). |
+| `LARP_BARRIER_COALESCE` | `1` | off | Test (Loom, `docs/loom-barriers.md`): back-to-back title barrier calls with no work between are recorded as one call, covered global barriers dropped. |
+| `LARP_COMPUTE_CHAIN` | `1` | off | Test (Loom): inside a run of compute dispatches started by a barrier ordering all work (or all shading), later title buffer barriers wait for compute shading only. Watch for flicker. |
+| `LARP_COMPUTE_CHAIN_TEX` | `1` | off | Test (Loom): `LARP_COMPUTE_CHAIN` for texture barriers whose layout before is a compute shader's. Watch for flicker. |
+| `LARP_SYNC_AFTER_COMPUTE` | `1` | off | Test (Loom): title barriers just before a compute dispatch make only compute wait; graphics waits for that compute before its next work, so compute can overlap graphics still running. Watch for flicker. |
 | `LARP_TEX_ATLAS` | `0`, `1` | on with the Mid-Layer | The map's texture places (`atlas-textures.txt`) for the Mid-Layer. |
 | `LARP_TEX_LINKS` | `1` | off | Research: lists every streamed texture the title is handed in `tex-links.tsv`. |
 | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |

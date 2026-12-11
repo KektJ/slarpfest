@@ -183,24 +183,24 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    crate::barriers::record_textures(list.list(), std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours transitions from HUDLESS_REST to COPY_DEST and back; same size,
     // one level, formats of one family.
     unsafe {
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.list().ResourceBarrier(&[crate::host::transition(
             &copy,
             HUDLESS_REST,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
-        list.list.CopyResource(&copy, texture);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.list().CopyResource(&copy, texture);
+        list.list().ResourceBarrier(&[crate::host::transition(
             &copy,
             D3D12_RESOURCE_STATE_COPY_DEST,
             HUDLESS_REST,
         )]);
     }
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    crate::barriers::record_textures(list.list(), std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
     // list has run.
