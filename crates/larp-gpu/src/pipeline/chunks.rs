@@ -959,7 +959,10 @@ fn parse_last(text: &str) -> Option<[f32; 3]> {
 
 fn report() {
     let (cells, pairs) = with_library(|lib| (lib.cells.len(), lib.keys)).unwrap_or((0, 0));
+    let (from_tick, from_camera) = crate::place::sources();
     tracing::info!(
+        positions_from_script_tick = from_tick,
+        positions_from_camera = from_camera,
         library_cells = cells,
         library_pairs = pairs,
         noted_this_run = NOTED.load(Relaxed),

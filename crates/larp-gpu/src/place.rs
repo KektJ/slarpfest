@@ -114,23 +114,107 @@ pub fn wanted() -> bool {
         || crate::texatlas::on()
 }
 
+/// A position the title could hold: finite, inside the map's bounds, and
+/// not the origin (a world not loaded yet).
+fn sane(p: [f32; 3]) -> bool {
+    p.iter().all(|v| v.is_finite() && v.abs() < 50_000.0) && p.iter().any(|v| *v != 0.0)
+}
+
 /// The player's position and whether they are in a vehicle, as the title's
 /// scripts see it this frame; none where there is no player (the menu, a
 /// load). Called by the app's script tick, once a frame.
 pub fn set_player(got: Option<([f32; 3], bool)>) {
-    let sane = got.filter(|(p, _)| {
-        p.iter().all(|v| v.is_finite() && v.abs() < 50_000.0) && p.iter().any(|v| *v != 0.0)
-    });
+    let sane = got.filter(|(p, _)| sane(*p));
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) =
         sane.map(|(p, car)| (p, car, Instant::now()));
 }
 
-/// The latest position [`set_player`] handed over, unless it is stale.
+/// The camera's position in the world, read by the app from the title's
+/// frame record ([`set_camera_source`]): where the player's position comes
+/// from when the script tick gives none.
+static CAMERA: OnceLock<fn() -> Option<[f32; 3]>> = OnceLock::new();
+
+/// Gives the place service the camera's position, the fallback for when
+/// the script tick ([`set_player`]) hands over no position. Call before
+/// the title runs.
+pub fn set_camera_source(source: fn() -> Option<[f32; 3]>) {
+    let _ = CAMERA.set(source);
+}
+
+/// Speeds (m/s, horizontal, over at least [`CAR_WINDOW`]) at which the
+/// camera fallback takes the player to be in a vehicle, and back on foot.
+/// The camera orbits a few metres from the player, so a quick turn of it is
+/// below the first; a sprint on foot is about 7 m/s.
+const CAR_FROM: f32 = 10.0;
+const FOOT_BELOW: f32 = 4.0;
+const CAR_WINDOW: Duration = Duration::from_secs(1);
+
+/// The camera fallback's state: the sample its speed is measured from and
+/// whether it takes the player to be in a vehicle.
+struct CameraGuess {
+    from: Option<([f32; 3], Instant)>,
+    car: bool,
+}
+
+static CAMERA_GUESS: Mutex<CameraGuess> = Mutex::new(CameraGuess { from: None, car: false });
+
+/// Where the latest position came from, for the place thread's report:
+/// positions taken from the script tick and from the camera.
+static FROM_TICK: AtomicU64 = AtomicU64::new(0);
+static FROM_CAMERA: AtomicU64 = AtomicU64::new(0);
+
+/// The vehicle flag for a camera at `p` at `t`, moving on from `g`.
+fn guess_car(g: &mut CameraGuess, p: [f32; 3], t: Instant) -> bool {
+    match g.from {
+        Some((q, at)) if t.duration_since(at) >= CAR_WINDOW => {
+            let dt = t.duration_since(at).as_secs_f32();
+            let speed = (p[0] - q[0]).hypot(p[1] - q[1]) / dt;
+            // A jump (a load, a cut): no speed from it.
+            if speed <= 120.0 {
+                if speed >= CAR_FROM {
+                    g.car = true;
+                } else if speed < FOOT_BELOW {
+                    g.car = false;
+                }
+            }
+            g.from = Some((p, t));
+        }
+        None => g.from = Some((p, t)),
+        _ => {}
+    }
+    g.car
+}
+
+/// The latest position [`set_player`] handed over, unless it is stale;
+/// failing that, the camera's ([`set_camera_source`]), with the vehicle
+/// flag guessed from its speed.
 pub(crate) fn latest() -> Option<([f32; 3], bool)> {
     let latest = *LATEST.lock().unwrap_or_else(|e| e.into_inner());
-    latest
-        .filter(|&(_, _, at)| at.elapsed() < STALE)
-        .map(|(p, car, _)| (p, car))
+    if let Some((p, car, _)) = latest.filter(|&(_, _, at)| at.elapsed() < STALE) {
+        FROM_TICK.fetch_add(1, Relaxed);
+        return Some((p, car));
+    }
+    let p = CAMERA.get().and_then(|read| read()).filter(|p| sane(*p));
+    let mut g = CAMERA_GUESS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = p else {
+        g.from = None;
+        return None;
+    };
+    let car = guess_car(&mut g, p, Instant::now());
+    if FROM_CAMERA.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            x = format_args!("{:.1}", p[0]),
+            y = format_args!("{:.1}", p[1]),
+            z = format_args!("{:.1}", p[2]),
+            "place: the player's position from the camera (the script tick gave none)"
+        );
+    }
+    Some((p, car))
+}
+
+/// How many positions came from the script tick and from the camera.
+pub(crate) fn sources() -> (u64, u64) {
+    (FROM_TICK.load(Relaxed), FROM_CAMERA.load(Relaxed))
 }
 
 /// Whether the point ahead is on (`LARP_CHUNKS_LEAD=0` turns it off).
@@ -246,6 +330,34 @@ mod tests {
         };
         // The point ahead lies in the cell 40 to the east.
         assert!(to_cell((40, 0), n.ahead().unwrap()) < 20.0);
+    }
+
+    #[test]
+    fn camera_guesses_a_vehicle_by_speed() {
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        let mut g = CameraGuess { from: None, car: false };
+        assert!(!guess_car(&mut g, [0.0, 0.0, 0.0], at(0.0)));
+        // A quick orbit of the camera: 6 m in a second, still on foot.
+        assert!(!guess_car(&mut g, [6.0, 0.0, 0.0], at(1.0)));
+        // Under the window: no new measurement.
+        assert!(!guess_car(&mut g, [60.0, 0.0, 0.0], at(1.5)));
+        // 20 m/s over the window: a vehicle.
+        assert!(guess_car(&mut g, [26.0, 0.0, 0.0], at(2.0)));
+        // Slowing to 6 m/s keeps it (between the two thresholds).
+        assert!(guess_car(&mut g, [32.0, 0.0, 0.0], at(3.0)));
+        // A jump of a kilometre (a load) is no speed: unchanged.
+        assert!(guess_car(&mut g, [1032.0, 0.0, 0.0], at(4.0)));
+        // Standing: on foot again.
+        assert!(!guess_car(&mut g, [1033.0, 0.0, 0.0], at(5.0)));
+    }
+
+    #[test]
+    fn sane_positions() {
+        assert!(sane([10.0, -20.0, 3.0]));
+        assert!(!sane([0.0, 0.0, 0.0]));
+        assert!(!sane([f32::NAN, 1.0, 1.0]));
+        assert!(!sane([60_000.0, 1.0, 1.0]));
     }
 
     #[test]

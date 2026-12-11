@@ -294,6 +294,9 @@ pub fn run(
     crate::weather::install(&hash, image.base());
     // Co-op's script tick and natives (`LARP_COOP=1`; unset: nothing placed).
     crate::coop_natives::install(&hash, image.base());
+    // The Atlas's fallback for the player's position, the camera's (only
+    // when a part that works by place is on).
+    crate::hooks::place_camera(&hash, image.base());
     // Static Arrow Lake / non-AMD Zen 2 ISA patcher (byte-verified against 1.0.2.1; opt-out LARP_PATCH_ZEN2=0).
     apply_zen2_patches(&image);
     // Last of the hooks in the title's code, so that its byte checks see
